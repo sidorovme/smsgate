@@ -83,6 +83,44 @@ static const int BODY_TOP = 18;   // первая строка контента 
 
 int bootY = BODY_TOP;  // текущая Y для boot-сообщений (в синей зоне)
 
+// ── Журнал событий ──────────────────────────────────
+// Вторая страница экрана: последние события, инициированные прошивкой (питание
+// модема, перезагрузка ESP, команды), и то, что сообщил сам модем (строки "M:...").
+// Экран чередует «Статус» и «События»; новое событие сразу показывает журнал.
+#ifndef EVENT_HOLD_MS
+#define EVENT_HOLD_MS   15000   // сколько держать журнал после нового события
+#endif
+#ifndef PAGE_STATUS_MS
+#define PAGE_STATUS_MS  6000    // чередование страниц без новых событий
+#endif
+#ifndef PAGE_EVENTS_MS
+#define PAGE_EVENTS_MS  4000
+#endif
+
+#define EVT_N      4            // строк журнала (столько помещается в синей зоне)
+#define EVT_TEXT   16           // 15 символов текста: "мм:сс " + 15 = 21 знак = ширина экрана
+#define EVT_MAGIC  0x45565431UL
+
+struct DisplayEvent {
+    uint32_t sec;               // uptime на момент события
+    char     text[EVT_TEXT];
+};
+
+// RTC-память переживает программную перезагрузку, watchdog и panic — после
+// рестарта ESP видно, что ему предшествовало. Сбрасывается при включении питания.
+RTC_NOINIT_ATTR DisplayEvent evtLog[EVT_N];
+RTC_NOINIT_ATTR uint32_t evtHead;    // куда писать следующее событие
+RTC_NOINIT_ATTR uint32_t evtCount;
+RTC_NOINIT_ATTR uint32_t evtMagic;
+
+enum DisplayPage { PAGE_STATUS, PAGE_EVENTS };
+DisplayPage displayPage    = PAGE_STATUS;
+uint32_t    pageSinceMs    = 0;
+uint32_t    pageHoldMs     = PAGE_STATUS_MS;
+bool        displayBooting = true;   // пока идёт boot-экран, события только копятся
+
+void displayEvents();
+
 // ── Хелперы ─────────────────────────────────────────
 
 void drawSeparator(int y) {
@@ -139,9 +177,61 @@ void formatUptime(uint32_t sec, char* buf) {
     }
 }
 
+// Отметка времени события: до часа "мм:сс", дальше "ЧhММ", дальше дни.
+void formatStamp(uint32_t sec, char* buf, size_t n) {
+    unsigned long s = sec;
+    if (s < 3600)        snprintf(buf, n, "%02lu:%02lu", s / 60, s % 60);
+    else if (s < 360000) snprintf(buf, n, "%luh%02lu", s / 3600, (s % 3600) / 60);
+    else                 snprintf(buf, n, "%lud", s / 86400);
+}
+
+// Нижняя строка обеих страниц: uptime + свободная куча.
+void drawFooter() {
+    drawSeparator(53);
+    oled.drawBitmap(0, 55, icon_clock, 8, 8, SSD1306_WHITE);
+
+    char uptimeBuf[24];
+    uint32_t sec = (millis() - startTime) / 1000;
+    formatUptime(sec, uptimeBuf);
+    oled.setCursor(10, 55);
+    oled.print(uptimeBuf);
+
+    // Heap по правому краю в KB
+    char heapBuf[12];
+    snprintf(heapBuf, sizeof(heapBuf), "%luKB", (unsigned long)(ESP.getFreeHeap() / 1024));
+    int heapX = OLED_WIDTH - strlen(heapBuf) * 6;
+    oled.setCursor(heapX, 55);
+    oled.print(heapBuf);
+}
+
 // ── Функции дисплея ─────────────────────────────────
 
+// Добавить строку в журнал событий и сразу показать его (текст — ASCII, до 15 символов).
+// Рисуем немедленно: после события обычно идёт блокирующий код (delay, AT-диалог).
+void displayLogEvent(const char* text) {
+    DisplayEvent& e = evtLog[evtHead];
+    e.sec = (millis() - startTime) / 1000;
+    snprintf(e.text, sizeof(e.text), "%s", text);
+    evtHead = (evtHead + 1) % EVT_N;
+    if (evtCount < EVT_N) evtCount++;
+
+    if (displayBooting) return;
+    displayPage = PAGE_EVENTS;
+    pageSinceMs = millis();
+    pageHoldMs  = EVENT_HOLD_MS;
+    displayEvents();
+}
+
 void displayInit() {
+    // Журнал событий: после включения питания (или мусора в RTC-памяти) начинаем с чистого.
+    if (esp_reset_reason() == ESP_RST_POWERON || evtMagic != EVT_MAGIC ||
+        evtHead >= EVT_N || evtCount > EVT_N) {
+        evtHead = 0;
+        evtCount = 0;
+        evtMagic = EVT_MAGIC;
+    }
+    for (int i = 0; i < EVT_N; i++) evtLog[i].text[EVT_TEXT - 1] = '\0';
+
     Wire.begin(OLED_SDA, OLED_SCL);
 
     if (!oled.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
@@ -182,6 +272,13 @@ void displayBootReady() {
     oled.print("Ready!");
 
     oled.display();
+
+    // Загрузка окончена: дальше события рисуются сразу; первым показываем журнал
+    // (в нём причина старта ESP и то, что прошивка делала с модемом при загрузке).
+    displayBooting = false;
+    displayPage = PAGE_EVENTS;
+    pageSinceMs = millis();
+    pageHoldMs  = EVENT_HOLD_MS;
 }
 
 // ── Макет статус-экрана ─────────────────────────────
@@ -237,26 +334,52 @@ void displayStatus() {
         oled.setTextSize(1);  // вернуть шрифт
     }
 
-    // ── Разделитель (y=53) ──
-    drawSeparator(53);
-
-    // ── Uptime + Heap (y=55, 8px, шрифт 1x) ──
-    oled.drawBitmap(0, 55, icon_clock, 8, 8, SSD1306_WHITE);
-    {
-        char uptimeBuf[16];
-        uint32_t sec = (millis() - startTime) / 1000;
-        formatUptime(sec, uptimeBuf);
-        oled.setCursor(10, 55);
-        oled.print(uptimeBuf);
-
-        // Heap по правому краю в KB
-        uint32_t heapKB = ESP.getFreeHeap() / 1024;
-        char heapBuf[8];
-        snprintf(heapBuf, sizeof(heapBuf), "%luKB", heapKB);
-        int heapX = OLED_WIDTH - strlen(heapBuf) * 6;
-        oled.setCursor(heapX, 55);
-        oled.print(heapBuf);
-    }
+    // ── Разделитель (y=53) + Uptime + Heap (y=55, 8px, шрифт 1x) ──
+    drawFooter();
 
     oled.display();
+}
+
+// ── Макет страницы «События» ────────────────────────
+//  y= 0..15    gate-Alena        📶 66%   тот же жёлтый заголовок
+//  y=18..52    00:00 boot: power-on       4 строки по 9px, новые снизу;
+//              00:02 modem pwr cycle      слева uptime события, "M:" — сообщил модем
+//              00:08 modem init OK
+//              00:31 M:RDY
+//  y=53/55     ── 🕐 00:00:42      234KB   тот же низ: uptime «сейчас» для сравнения
+
+void displayEvents() {
+    oled.clearDisplay();
+    oled.setTextSize(1);
+    oled.setTextColor(SSD1306_WHITE);
+
+    drawHeader(DEVICE_ID);
+
+    if (evtCount == 0) {
+        oled.setCursor(0, BODY_TOP);
+        oled.print("no events");
+    }
+    for (uint32_t i = 0; i < evtCount; i++) {
+        const DisplayEvent& e = evtLog[(evtHead + EVT_N - evtCount + i) % EVT_N];
+        char stamp[12];
+        formatStamp(e.sec, stamp, sizeof(stamp));
+        char line[24];
+        snprintf(line, sizeof(line), "%-5.5s %s", stamp, e.text);
+        oled.setCursor(0, BODY_TOP + i * 9);
+        oled.print(line);
+    }
+
+    drawFooter();
+    oled.display();
+}
+
+// Перерисовка экрана из loop(): чередует страницы «Статус» и «События».
+void displayTick() {
+    if (millis() - pageSinceMs >= pageHoldMs) {
+        displayPage = (displayPage == PAGE_STATUS) ? PAGE_EVENTS : PAGE_STATUS;
+        pageSinceMs = millis();
+        pageHoldMs  = (displayPage == PAGE_STATUS) ? PAGE_STATUS_MS : PAGE_EVENTS_MS;
+    }
+    if (displayPage == PAGE_EVENTS) displayEvents();
+    else displayStatus();
 }
