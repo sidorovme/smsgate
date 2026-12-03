@@ -179,7 +179,9 @@ def _progress_start(key, gateway, text):
 
 
 def _progress_update(key, gateway, text, final=True):
-    """Edit the progress message; fall back to a new message if it is gone."""
+    """Edit the progress message; fall back to a new message if it is gone.
+    Callers send the progress message before publishing the command, so a fast reply
+    from the gateway always finds it."""
     with _send_lock:
         mid = _progress.pop(key, None) if final else _progress.get(key)
     if mid is not None and telegram.edit_message(
@@ -360,14 +362,16 @@ def handle_ussd_command(gateway, arg):
         _ussd_id += 1
         req_id = _ussd_id
     payload = {"id": req_id, "cancel": True} if cancel else {"id": req_id, "code": arg}
+    # Сообщение о ходе — до публикации: ответ шлюза может прийти раньше, чем Telegram вернёт его id
+    _ussd_pending[req_id] = gateway["name"]
+    _progress_start(("ussd", req_id), gateway, "⏳ Жду ответ оператора…")
     info = _client.publish(gateway["ussd_topic"], json.dumps(payload), qos=1)
     if info.rc != mqtt.MQTT_ERR_SUCCESS:
-        _reply(gateway, "❌ Не удалось передать команду шлюзу (MQTT).")
+        if _ussd_pending.pop(req_id, None) is not None:
+            _progress_update(("ussd", req_id), gateway, "❌ Не удалось передать команду шлюзу (MQTT).")
         return
 
     log.info("USSD #%d %s via %s", req_id, "cancel" if cancel else arg, gateway["name"])
-    _ussd_pending[req_id] = gateway["name"]
-    _progress_start(("ussd", req_id), gateway, "⏳ Жду ответ оператора…")
 
     def on_timeout():
         if _ussd_pending.pop(req_id, None) is not None:
@@ -467,14 +471,15 @@ def handle_forward_command(gateway, args):
         _ussd_id += 1
         req_id = _ussd_id
     payload["id"] = req_id
+    _forward_pending[req_id] = (gateway["name"], action, affected)
+    _progress_start(("fwd", req_id), gateway, "⏳ Запрашиваю у оператора (может занять до минуты)…")
     info = _client.publish(gateway["forward_topic"], json.dumps(payload), qos=1)
     if info.rc != mqtt.MQTT_ERR_SUCCESS:
-        _reply(gateway, "❌ Не удалось передать команду шлюзу (MQTT).")
+        if _forward_pending.pop(req_id, None) is not None:
+            _progress_update(("fwd", req_id), gateway, "❌ Не удалось передать команду шлюзу (MQTT).")
         return
 
     log.info("Forward #%d %s via %s", req_id, action, gateway["name"])
-    _forward_pending[req_id] = (gateway["name"], action, affected)
-    _progress_start(("fwd", req_id), gateway, "⏳ Запрашиваю у оператора (может занять до минуты)…")
 
     def on_timeout():
         if _forward_pending.pop(req_id, None) is not None:
@@ -567,17 +572,21 @@ def handle_update_command(gateway, version):
         req_id = _ussd_id
     payload = {"id": req_id, "version": rel["version"], "url": rel["url"],
                "sha256": rel["sha256"], "size": rel["size"]}
-    info = _client.publish(gateway["ota_topic"], json.dumps(payload), qos=1)
-    if info.rc != mqtt.MQTT_ERR_SUCCESS:
-        _reply(gateway, "❌ Не удалось передать команду шлюзу (MQTT).")
-        return
-
-    log.info("OTA #%d %s: %s -> %s", req_id, gateway["name"], current, rel["version"])
+    # Сообщение о ходе — до публикации: шлюз отвечает «0%» быстрее, чем Telegram вернёт его id
     with _send_lock:
         _ota_pending[req_id] = (gateway["name"], rel["version"], current)
     _progress_start(("ota", req_id), gateway,
                     f"⏳ Обновляю <b>{name}</b>: <code>{esc(current)}</code> → "
                     f"<code>{esc(rel['version'])}</code>")
+    info = _client.publish(gateway["ota_topic"], json.dumps(payload), qos=1)
+    if info.rc != mqtt.MQTT_ERR_SUCCESS:
+        with _send_lock:
+            pending = _ota_pending.pop(req_id, None)
+        if pending is not None:
+            _progress_update(("ota", req_id), gateway, "❌ Не удалось передать команду шлюзу (MQTT).")
+        return
+
+    log.info("OTA #%d %s: %s -> %s", req_id, gateway["name"], current, rel["version"])
 
     def on_timeout():
         with _send_lock:
@@ -674,16 +683,17 @@ def handle_send_command(gateway, parts):
         "to": number,
         "parts": [{"pdu": pdu, "len": length} for pdu, length in pdus],
     }
-    info = _client.publish(gateway["send_topic"], json.dumps(payload), qos=1)
-    if info.rc != mqtt.MQTT_ERR_SUCCESS:
-        db.fail_pending(msg_id)
-        _reply(gateway, "❌ Не удалось передать команду шлюзу (MQTT). Повторите позже.")
-        return
-
-    log.info("Send #%d to %s via %s (%d parts)", msg_id, number, gateway["name"], len(pdus))
     _progress_start(("send", msg_id), gateway,
                     f"⏳ Отправляю на <b>{telegram.escape_html(number)}</b>"
                     + (f" ({len(pdus)} ч.)" if len(pdus) > 1 else ""))
+    info = _client.publish(gateway["send_topic"], json.dumps(payload), qos=1)
+    if info.rc != mqtt.MQTT_ERR_SUCCESS:
+        db.fail_pending(msg_id)
+        _progress_update(("send", msg_id), gateway,
+                         "❌ Не удалось передать команду шлюзу (MQTT). Повторите позже.")
+        return
+
+    log.info("Send #%d to %s via %s (%d parts)", msg_id, number, gateway["name"], len(pdus))
 
     def on_timeout():
         if db.is_pending(msg_id):
