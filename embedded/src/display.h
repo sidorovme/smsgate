@@ -46,10 +46,7 @@ int bootY = BODY_TOP;  // текущая Y для boot-сообщений (в с
 // ── Журнал событий ──────────────────────────────────
 // Вторая страница экрана: последние события, инициированные прошивкой (питание
 // модема, перезагрузка ESP, команды), и то, что сообщил сам модем (строки "M:...").
-// Страницы переключает кнопка BOOT; новое событие на время показывает журнал.
-#ifndef EVENT_HOLD_MS
-#define EVENT_HOLD_MS   15000   // сколько держать журнал после нового события
-#endif
+// Страницы переключает только кнопка BOOT; по умолчанию — статус.
 
 #define EVT_N      8            // строк журнала: страница целиком, 8 строк по 8px
 #define EVT_TEXT   16           // 15 символов текста: "мм:сс " + 15 = 21 знак = ширина экрана
@@ -69,7 +66,6 @@ RTC_NOINIT_ATTR uint32_t evtMagic;
 
 enum DisplayPage { PAGE_STATUS, PAGE_EVENTS };
 DisplayPage userPage       = PAGE_STATUS;  // выбранная кнопкой
-uint32_t    eventShowMs    = 0;            // когда событие вывело журнал (0 — не выводило)
 bool        displayBooting = true;         // пока идёт boot-экран, события только копятся
 
 void displayEvents();
@@ -209,25 +205,15 @@ void drawFooter() {
 
 // ── Страницы ─────────────────────────────────────────
 
-// Что показывать сейчас: журнал после свежего события, иначе выбранное кнопкой.
-DisplayPage visiblePage() {
-    if (eventShowMs != 0) {
-        if (millis() - eventShowMs < EVENT_HOLD_MS) return PAGE_EVENTS;
-        eventShowMs = 0;
-    }
-    return userPage;
-}
-
 void displayRedraw() {
-    if (visiblePage() == PAGE_EVENTS) displayEvents();
+    if (userPage == PAGE_EVENTS) displayEvents();
     else displayStatus();
 }
 
-// Кнопка: переключить страницу (если журнал выведен событием — вернуться к статусу).
+// Кнопка: переключить страницу.
 void displayNextPage() {
     if (displayBooting) return;
-    userPage = (visiblePage() == PAGE_STATUS) ? PAGE_EVENTS : PAGE_STATUS;
-    eventShowMs = 0;
+    userPage = (userPage == PAGE_STATUS) ? PAGE_EVENTS : PAGE_STATUS;
     displayRedraw();
 }
 
@@ -250,8 +236,9 @@ void displayButtonPoll() {
 
 // ── Функции дисплея ─────────────────────────────────
 
-// Добавить строку в журнал событий и сразу показать его (текст — ASCII, до 15 символов).
-// Рисуем немедленно: после события обычно идёт блокирующий код (delay, AT-диалог).
+// Добавить строку в журнал событий (текст — ASCII, до 15 символов). Страницу не
+// переключает; если журнал открыт — перерисовываем сразу: после события обычно
+// идёт блокирующий код (delay, AT-диалог) и loop() экран не обновит.
 void displayLogEvent(const char* text) {
     DisplayEvent& e = evtLog[evtHead];
     e.sec = (millis() - startTime) / 1000;
@@ -259,9 +246,7 @@ void displayLogEvent(const char* text) {
     evtHead = (evtHead + 1) % EVT_N;
     if (evtCount < EVT_N) evtCount++;
 
-    if (displayBooting) return;
-    eventShowMs = millis() | 1;   // 0 зарезервирован под «не выводило»
-    displayEvents();
+    if (!displayBooting && userPage == PAGE_EVENTS) displayEvents();
 }
 
 void displayInit() {
@@ -319,10 +304,9 @@ void displayBootReady() {
 
     oled.display();
 
-    // Загрузка окончена: дальше события рисуются сразу; первым показываем журнал
-    // (в нём причина старта ESP и то, что прошивка делала с модемом при загрузке).
+    // Загрузка окончена: дальше — страница статуса (журнал — по кнопке BOOT).
     displayBooting = false;
-    eventShowMs = millis() | 1;
+    userPage = PAGE_STATUS;
 }
 
 // ── Макет статус-страницы ───────────────────────────
