@@ -1,20 +1,37 @@
 #pragma once
 
-// Дерево MQTT-топиков шлюза. Задаётся одним параметром MQTT_BASE в config.h
-// (например "sms/gate-yauheni"); backend строит такие же топики из mqtt_base в gateways.yaml.
-#ifndef MQTT_BASE
-#error "MQTT_BASE не задан в config.h (например \"sms/gate-1\")"
-#endif
+#include <Arduino.h>
 
-#define MQTT_TOPIC                MQTT_BASE "/incoming"        // входящие SMS (PDU)
-#define MQTT_STATUS_TOPIC         MQTT_BASE "/status"          // метрики устройства (retained)
-#define MQTT_AVAILABILITY_TOPIC   MQTT_BASE "/availability"    // online/offline (LWT, retained)
-#define MQTT_CMD_TOPIC            MQTT_BASE "/cmd"             // команды: reboot, reset-modem, modem-off, modem-on, status
-#define MQTT_SEND_TOPIC           MQTT_BASE "/send"            // задания на отправку SMS (JSON с PDU)
-#define MQTT_SEND_RESULT_TOPIC    MQTT_BASE "/send-result"     // результат отправки
-#define MQTT_REPORT_TOPIC         MQTT_BASE "/report"          // отчёты о доставке (PDU)
-#define MQTT_USSD_TOPIC           MQTT_BASE "/ussd"            // USSD-запросы (JSON)
-#define MQTT_USSD_RESULT_TOPIC    MQTT_BASE "/ussd-result"     // ответы на USSD
-#define MQTT_FORWARD_TOPIC        MQTT_BASE "/forward"         // управление переадресацией звонков (JSON)
-#define MQTT_FORWARD_RESULT_TOPIC MQTT_BASE "/forward-result"  // состояние переадресации
-#define MQTT_DEBUG_TOPIC          MQTT_BASE "/debug"           // диагностические строки (не retained)
+// Дерево MQTT-топиков шлюза: строится при старте от настройки mqtt_base (NVS,
+// например "sms/gate-yauheni"); backend строит такие же топики из mqtt_base в gateways.yaml.
+struct Topics {
+    String incoming;       // входящие SMS (PDU)
+    String status;         // метрики устройства (retained)
+    String availability;   // online/offline (LWT, retained)
+    String cmd;            // команды: reboot, reset-modem, modem-off, modem-on, status
+    String send;           // задания на отправку SMS (JSON с PDU)
+    String sendResult;     // результат отправки
+    String report;         // отчёты о доставке (PDU)
+    String ussd;           // USSD-запросы (JSON)
+    String ussdResult;     // ответы на USSD
+    String forward;        // управление переадресацией звонков (JSON)
+    String forwardResult;  // состояние переадресации
+    String debug;          // диагностические строки (не retained)
+};
+
+Topics topics;
+
+void buildTopics(const String& base) {
+    topics.incoming      = base + "/incoming";
+    topics.status        = base + "/status";
+    topics.availability  = base + "/availability";
+    topics.cmd           = base + "/cmd";
+    topics.send          = base + "/send";
+    topics.sendResult    = base + "/send-result";
+    topics.report        = base + "/report";
+    topics.ussd          = base + "/ussd";
+    topics.ussdResult    = base + "/ussd-result";
+    topics.forward       = base + "/forward";
+    topics.forwardResult = base + "/forward-result";
+    topics.debug         = base + "/debug";
+}

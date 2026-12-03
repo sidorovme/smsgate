@@ -1,25 +1,26 @@
 #pragma once
 
+// Необязательный файл: скопируйте в config.h, чтобы собрать прошивку,
+// которая при первом старте сама запишет эти настройки в NVS.
+//
+// Настройки хранятся в NVS устройства и переживают перепрошивку. Значения отсюда
+// переносятся только в те ключи, которых в NVS ещё нет, — уже настроенное
+// устройство они не перезапишут. Менять настройки — в USB-консоли (115200):
+//   help | show | set <key> <value> | unset <key> | reboot
+//
+// Без config.h собирается общая прошивка: на новом устройстве настройки
+// задаются из консоли (set wifi_ssid ..., set wifi_pass ..., set mqtt_host ...).
+
 // ── Wi-Fi ──────────────────────────────────────────────
 #define WIFI_SSID     "MyAwesomeSSID"
 #define WIFI_PASS     "MyAwesomePass"
 
 // ── MQTT ──────────────────────────────────────────────
-#define MQTT_BROKER    "1.2.3.4"
-#define MQTT_PORT      1883
-#define MQTT_BASE      "sms/gate-1"   // все топики шлюза: <MQTT_BASE>/incoming, /status, ... (см. topics.h)
-#define DEVICE_ID      "gate-1"
+#define MQTT_BROKER   "1.2.3.4"
+#define MQTT_PORT     1883
+// #define MQTT_USER  "gate"            // если брокер требует логин
+// #define MQTT_PASS  "secret"
+#define DEVICE_ID     "gate-1"          // пусто/не задано — gate-<MAC>
+#define MQTT_BASE     "sms/gate-1"      // корень топиков; не задано — sms/<имя>
 
-// ── SIM900 UART ────────────────────────────────────────
-#define SIM_RX_PIN    16   // ESP32 RX ← SIM900 TX
-#define SIM_TX_PIN    17   // ESP32 TX → SIM900 RX
-#define SIM_BAUD      115200
-#define SIM_POWER_PIN 4    // HIGH = питание модема включено
-
-// ── Таймауты (мс) ─────────────────────────────────────
-#define AT_TIMEOUT         2000
-#define WIFI_RETRY_MS      5000
-#define MQTT_RETRY_MS      5000   // пауза между попытками реконнекта к брокеру
-#define POLL_INTERVAL_MS   30000  // опрос SIM на неотправленные SMS
-#define STATUS_INTERVAL_MS 30000  // публикация статуса в MQTT
-#define WDT_TIMEOUT_SEC    60
+// Пины и таймауты — в defaults.h; здесь их можно переопределить.

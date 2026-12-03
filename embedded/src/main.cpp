@@ -6,7 +6,8 @@
 #include <Preferences.h>
 #include <vector>
 #include <stdarg.h>
-#include "config.h"
+#include "defaults.h"
+#include "settings.h"
 #include "topics.h"
 #include "display.h"
 
@@ -79,7 +80,7 @@ uint8_t recentFwdPos = 0;
 bool expectCdsPdu = false;        // после "+CDS: <len>" следующая строка — PDU отчёта
 
 // ── Диагностика в MQTT ─────────────────────────────────
-// Строки идут в Serial и в MQTT_DEBUG_TOPIC. Пока брокер недоступен, последние
+// Строки идут в Serial и в <base>/debug. Пока брокер недоступен, последние
 // DBG_BUF_N строк копятся и уходят после переподключения.
 #define DBG_BUF_N 16
 String   dbgBuf[DBG_BUF_N];
@@ -98,7 +99,7 @@ void dbg(const char* fmt, ...) {
     Serial.printf("[DBG] %s\n", out);
 
     if (mqtt.connected()) {
-        mqtt.publish(MQTT_DEBUG_TOPIC, out);
+        mqtt.publish(topics.debug.c_str(), out);
     } else {
         dbgBuf[dbgHead++ % DBG_BUF_N] = out;
         if (dbgCount < DBG_BUF_N) dbgCount++;
@@ -109,7 +110,7 @@ void dbg(const char* fmt, ...) {
 void flushDbg() {
     uint32_t first = dbgCount < DBG_BUF_N ? 0 : dbgHead;
     for (uint8_t i = 0; i < dbgCount; i++) {
-        mqtt.publish(MQTT_DEBUG_TOPIC, dbgBuf[(first + i) % DBG_BUF_N].c_str());
+        mqtt.publish(topics.debug.c_str(), dbgBuf[(first + i) % DBG_BUF_N].c_str());
     }
     dbgCount = 0;
     dbgHead = 0;
@@ -199,9 +200,10 @@ bool sendATok(const String& cmd, uint32_t timeout = AT_TIMEOUT) {
 
 void ensureWiFi() {
     if (WiFi.status() == WL_CONNECTED) return;
+    if (cfg.wifiSsid.length() == 0) return;  // не настроено: set wifi_ssid в консоли
 
     Serial.println("[WiFi] Connecting...");
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    WiFi.begin(cfg.wifiSsid.c_str(), cfg.wifiPass.c_str());
 
     uint32_t start = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - start < WIFI_RETRY_MS) {
@@ -270,6 +272,7 @@ bool waitModemReady(uint32_t timeoutMs) {
         attempt++;
         esp_task_wdt_reset();
         mqtt.loop();  // keep-alive: иначе брокер рвёт связь и диагностика до него не дойдёт
+        consolePoll(); // настройку можно поменять, даже если модем не поднимается
         String r = sendAT("AT", 1000);
         if (r.indexOf("OK") != -1) {
             dbg("Modem answered AT on try %d (%lu ms)", attempt, (unsigned long)(millis() - start));
@@ -363,23 +366,27 @@ bool initSIM900() {
 void ensureMQTT() {
     if (mqtt.connected()) return;
     if (WiFi.status() != WL_CONNECTED) return;
+    if (cfg.mqttHost.length() == 0) return;  // не настроено: set mqtt_host в консоли
 
     // Не долбить брокер каждым тиком loop() — попытка connect() блокирующая.
     if (lastMqttMs != 0 && millis() - lastMqttMs < MQTT_RETRY_MS) return;
     lastMqttMs = millis();
 
-    Serial.printf("[MQTT] Connecting to %s:%d...\n", MQTT_BROKER, MQTT_PORT);
+    Serial.printf("[MQTT] Connecting to %s:%u...\n", cfg.mqttHost.c_str(), cfg.mqttPort);
+    // Логин/пароль — только если заданы (иначе анонимно).
+    const char* user = cfg.mqttUser.length() ? cfg.mqttUser.c_str() : nullptr;
+    const char* pass = cfg.mqttPass.length() ? cfg.mqttPass.c_str() : nullptr;
     // LWT: при неожиданном обрыве брокер сам опубликует "offline" (retained).
-    if (mqtt.connect(DEVICE_ID, MQTT_AVAILABILITY_TOPIC, 0, true, "offline")) {
+    if (mqtt.connect(cfg.name.c_str(), user, pass, topics.availability.c_str(), 0, true, "offline")) {
         Serial.println("[MQTT] Connected");
-        mqtt.publish(MQTT_AVAILABILITY_TOPIC, "online", true); // birth-сообщение
-        mqtt.subscribe(MQTT_CMD_TOPIC);
-        mqtt.subscribe(MQTT_SEND_TOPIC, 1);
-        mqtt.subscribe(MQTT_USSD_TOPIC, 1);
-        mqtt.subscribe(MQTT_FORWARD_TOPIC, 1);
+        mqtt.publish(topics.availability.c_str(), "online", true); // birth-сообщение
+        mqtt.subscribe(topics.cmd.c_str());
+        mqtt.subscribe(topics.send.c_str(), 1);
+        mqtt.subscribe(topics.ussd.c_str(), 1);
+        mqtt.subscribe(topics.forward.c_str(), 1);
         flushDbg();
-        dbg("MQTT connected, wifi_rssi=%d", WiFi.RSSI());
-        Serial.printf("[MQTT] Subscribed to %s, %s\n", MQTT_CMD_TOPIC, MQTT_SEND_TOPIC);
+        dbg("MQTT connected, fw=%s wifi_rssi=%d", FW_VERSION, WiFi.RSSI());
+        Serial.printf("[MQTT] Subscribed to %s, %s\n", topics.cmd.c_str(), topics.send.c_str());
         publishStatus();
     } else {
         Serial.printf("[MQTT] Failed, rc=%d\n", mqtt.state());
@@ -394,6 +401,7 @@ void waitWithMqtt(uint32_t ms) {
         esp_task_wdt_reset();
         ensureMQTT();
         mqtt.loop();
+        consolePoll();
         delay(50);
     }
 }
@@ -414,15 +422,15 @@ bool forwardPDU(const String& pdu, int simIndex) {
 
     JsonDocument doc;
     doc["pdu"]       = pdu;
-    doc["device_id"] = DEVICE_ID;
+    doc["device_id"] = cfg.name;
     doc["sim_index"] = simIndex;
 
     String body;
     serializeJson(doc, body);
 
-    Serial.printf("[MQTT] Publish %s (%d bytes)\n", MQTT_TOPIC, body.length());
+    Serial.printf("[MQTT] Publish %s (%d bytes)\n", topics.incoming.c_str(), body.length());
 
-    if (mqtt.publish(MQTT_TOPIC, body.c_str())) {
+    if (mqtt.publish(topics.incoming.c_str(), body.c_str())) {
         Serial.printf("[MQTT] OK (index %d)\n", simIndex);
         smsForwarded++;
         return true;
@@ -534,10 +542,10 @@ void handleSimLine(const String& line) {
         }
         JsonDocument doc;
         doc["pdu"]       = line;
-        doc["device_id"] = DEVICE_ID;
+        doc["device_id"] = cfg.name;
         String body;
         serializeJson(doc, body);
-        mqtt.publish(MQTT_REPORT_TOPIC, body.c_str());
+        mqtt.publish(topics.report.c_str(), body.c_str());
         Serial.println("[CDS] Delivery report forwarded");
     }
 }
@@ -726,7 +734,7 @@ void publishSendResult(long id, bool ok, const std::vector<int>& refs, const Str
 
     String body;
     serializeJson(doc, body);
-    mqtt.publish(MQTT_SEND_RESULT_TOPIC, body.c_str());
+    mqtt.publish(topics.sendResult.c_str(), body.c_str());
 }
 
 void processSendJob(const SendJob& job) {
@@ -852,7 +860,7 @@ void publishUssdResult(long id, bool ok, int n, const String& text, int dcs, con
     }
     String body;
     serializeJson(doc, body);
-    mqtt.publish(MQTT_USSD_RESULT_TOPIC, body.c_str());
+    mqtt.publish(topics.ussdResult.c_str(), body.c_str());
 }
 
 void processUssdJob(const UssdJob& job) {
@@ -1012,7 +1020,7 @@ void processFwdJob(const FwdJob& job) {
     if (mqtt.connected()) {
         String body;
         serializeJson(doc, body);
-        mqtt.publish(MQTT_FORWARD_RESULT_TOPIC, body.c_str());
+        mqtt.publish(topics.forwardResult.c_str(), body.c_str());
     }
 }
 
@@ -1048,11 +1056,12 @@ void enqueueFwd(const byte* payload, unsigned int length) {
 
 // ── Статус и команды через MQTT ────────────────────────
 
-// Публикует метрики устройства в MQTT_STATUS_TOPIC (retained).
+// Публикует метрики устройства в <base>/status (retained).
 void publishStatus() {
     if (!mqtt.connected()) return;
 
     JsonDocument doc;
+    doc["fw_version"]    = FW_VERSION;
     doc["uptime_sec"]    = (millis() - startTime) / 1000;
     doc["wifi_rssi"]     = WiFi.RSSI();
     doc["wifi_ip"]       = WiFi.localIP().toString();
@@ -1071,7 +1080,7 @@ void publishStatus() {
 
     String body;
     serializeJson(doc, body);
-    mqtt.publish(MQTT_STATUS_TOPIC, body.c_str(), true); // retained
+    mqtt.publish(topics.status.c_str(), body.c_str(), true); // retained
 }
 
 // Перезагрузка ESP32 (команда reboot).
@@ -1079,7 +1088,7 @@ void doReboot() {
     Serial.println("[CMD] Reboot requested");
     logEvent("ESP reboot");
     if (mqtt.connected()) {
-        mqtt.publish(MQTT_AVAILABILITY_TOPIC, "offline", true);
+        mqtt.publish(topics.availability.c_str(), "offline", true);
         mqtt.loop(); // дать библиотеке отправить сообщение перед рестартом
     }
     delay(200);
@@ -1148,18 +1157,18 @@ void modemOn() {
     resetModem();
 }
 
-// Callback входящих MQTT-сообщений на MQTT_CMD_TOPIC.
+// Callback входящих MQTT-сообщений (<base>/cmd, /send, /ussd, /forward).
 // Только помечает команду; выполнение — в loop().
 void onMqttMessage(char* topic, byte* payload, unsigned int length) {
-    if (strcmp(topic, MQTT_SEND_TOPIC) == 0) {
+    if (strcmp(topic, topics.send.c_str()) == 0) {
         enqueueSend(payload, length);
         return;
     }
-    if (strcmp(topic, MQTT_FORWARD_TOPIC) == 0) {
+    if (strcmp(topic, topics.forward.c_str()) == 0) {
         enqueueFwd(payload, length);
         return;
     }
-    if (strcmp(topic, MQTT_USSD_TOPIC) == 0) {
+    if (strcmp(topic, topics.ussd.c_str()) == 0) {
         enqueueUssd(payload, length);
         return;
     }
@@ -1198,11 +1207,23 @@ void setup() {
     startTime = millis();
 
     Serial.begin(115200);
-    Serial.println("\n=== SMS Gateway starting ===");
+    Serial.printf("\n=== SMS Gateway starting, fw %s ===\n", FW_VERSION);
+
+    // Настройки из NVS (при первом старте — перенос из config.h) и дерево топиков
+    int seeded = settingsLoad();
+    buildTopics(cfg.mqttBase);
+    Serial.printf("[CFG] name=%s base=%s broker=%s:%u wifi=%s\n",
+                  cfg.name.c_str(), cfg.mqttBase.c_str(),
+                  cfg.mqttHost.length() ? cfg.mqttHost.c_str() : "(not set)", cfg.mqttPort,
+                  cfg.wifiSsid.length() ? cfg.wifiSsid.c_str() : "(not set)");
+    Serial.println("[CFG] Type 'help' for settings console");
 
     // OLED — инициализация первым, чтобы показывать прогресс загрузки
     displayInit();
     logEvent("boot: %s", resetReasonStr());
+    if (seeded > 0) logEvent("cfg seeded: %d", seeded);
+    if (cfg.wifiSsid.length() == 0) logEvent("no wifi config");
+    else if (cfg.mqttHost.length() == 0) logEvent("no mqtt config");
 
     // Watchdog
     esp_task_wdt_init(WDT_TIMEOUT_SEC, true);
@@ -1215,7 +1236,7 @@ void setup() {
     displayBoot("WiFi", WiFi.status() == WL_CONNECTED);
 
     // MQTT
-    mqtt.setServer(MQTT_BROKER, MQTT_PORT);
+    mqtt.setServer(cfg.mqttHost.c_str(), cfg.mqttPort);
     mqtt.setBufferSize(4096); // PDU входящих + задания на отправку до нескольких частей
     mqtt.setCallback(onMqttMessage);
     ensureMQTT();
@@ -1268,6 +1289,7 @@ void setup() {
 
 void loop() {
     esp_task_wdt_reset();
+    consolePoll();
 
     ensureWiFi();
     ensureMQTT();

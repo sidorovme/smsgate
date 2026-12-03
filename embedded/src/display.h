@@ -3,7 +3,8 @@
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
-#include "config.h"
+#include "defaults.h"
+#include "settings.h"
 
 // ── Extern-переменные из main.cpp ───────────────────
 extern bool     sim900Ok;
@@ -243,8 +244,8 @@ void displayInit() {
     oled.setTextSize(1);
     oled.setTextColor(SSD1306_WHITE);
 
-    // Заголовок с DEVICE_ID на всю жёлтую зону
-    drawHeader(DEVICE_ID);
+    // Заголовок с именем шлюза на всю жёлтую зону
+    drawHeader(cfg.name.c_str());
 
     oled.display();
     Serial.println("[OLED] Init OK");
@@ -270,6 +271,12 @@ void displayBootReady() {
 
     oled.setCursor(0, bootY + 3);
     oled.print("Ready!");
+
+    // Версия прошивки по правому краю (обрезаем, чтобы не наехать на "Ready!")
+    char ver[15];
+    snprintf(ver, sizeof(ver), "%s", FW_VERSION);
+    oled.setCursor(OLED_WIDTH - (int)strlen(ver) * 6, bootY + 3);
+    oled.print(ver);
 
     oled.display();
 
@@ -299,14 +306,14 @@ void displayStatus() {
     oled.setTextColor(SSD1306_WHITE);
 
     // ── Заголовок: имя шлюза + WiFi (вся жёлтая зона 0..15) ──
-    drawHeader(DEVICE_ID);
+    drawHeader(cfg.name.c_str());
 
     // ── MQTT (y=20, синяя зона, шрифт 1x) ──
     oled.drawBitmap(0, 20, icon_mqtt, 8, 8, SSD1306_WHITE);
     {
         char line[22];
         const char* status = mqtt.connected() ? "OK" : "OFF";
-        snprintf(line, sizeof(line), "%-15s %s", MQTT_BROKER, status);
+        snprintf(line, sizeof(line), "%-15.15s %s", cfg.mqttHost.length() ? cfg.mqttHost.c_str() : "not set", status);
         oled.setCursor(10, 20);
         oled.print(line);
     }
@@ -353,7 +360,7 @@ void displayEvents() {
     oled.setTextSize(1);
     oled.setTextColor(SSD1306_WHITE);
 
-    drawHeader(DEVICE_ID);
+    drawHeader(cfg.name.c_str());
 
     if (evtCount == 0) {
         oled.setCursor(0, BODY_TOP);

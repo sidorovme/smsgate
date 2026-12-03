@@ -264,6 +264,8 @@ def _fmt_status(gateway, online, age, st):
     if st.get("last_error"):
         lines.append(f"Последняя ошибка: {esc(str(st['last_error']))}")
     lines.append(f"Heap: {st.get('free_heap', 0) // 1024} КБ")
+    if st.get("fw_version"):
+        lines.append(f"Прошивка: <code>{esc(str(st['fw_version']))}</code>")
     count, total = health.incidents(gateway)
     if count:
         lines.append(f"Сбоев за 24 ч: {count} (суммарно {health.fmt_duration(total)})")
