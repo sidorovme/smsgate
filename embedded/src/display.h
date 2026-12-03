@@ -8,56 +8,14 @@
 
 // ── Extern-переменные из main.cpp ───────────────────
 extern bool     sim900Ok;
+extern bool     modemEnabled;
+extern uint32_t modemSeenMs;
 extern uint32_t smsForwarded;
 extern uint32_t smsPending;
 extern uint32_t startTime;
 extern PubSubClient mqtt;
 
 // ── Bitmap-иконки 8x8 ──────────────────────────────
-
-// WiFi — дуги сигнала
-static const uint8_t PROGMEM icon_wifi[] = {
-    0b00011000,
-    0b01100110,
-    0b10000001,
-    0b00011000,
-    0b01100110,
-    0b00000000,
-    0b00011000,
-    0b00011000
-};
-
-// MQTT — облако
-static const uint8_t PROGMEM icon_mqtt[] = {
-    0b00111000,
-    0b01000100,
-    0b10000010,
-    0b10000011,
-    0b10000001,
-    0b11111111,
-    0b01111110,
-    0b00000000
-};
-
-// SIM — карточка (16x16 для крупной SMS-строки)
-static const uint8_t PROGMEM icon_sim16[] = {
-    0b00111111, 0b11000000,
-    0b00100000, 0b01100000,
-    0b00100000, 0b00100000,
-    0b00100000, 0b00100000,
-    0b00111111, 0b11100000,
-    0b00100000, 0b00100000,
-    0b00101010, 0b10100000,
-    0b00100101, 0b00100000,
-    0b00101010, 0b10100000,
-    0b00100101, 0b00100000,
-    0b00101010, 0b10100000,
-    0b00100101, 0b00100000,
-    0b00101010, 0b10100000,
-    0b00111111, 0b11100000,
-    0b00000000, 0b00000000,
-    0b00000000, 0b00000000
-};
 
 // Clock — часы
 static const uint8_t PROGMEM icon_clock[] = {
@@ -81,26 +39,21 @@ Adafruit_SSD1306 oled(OLED_WIDTH, OLED_HEIGHT, &Wire, -1);
 // целиком в жёлтой зоне, весь контент — в синей (с отступом от стыка).
 static const int HEADER_H = 16;   // высота жёлтой зоны
 static const int BODY_TOP = 18;   // первая строка контента в синей зоне
+static const int CHAR_W   = 6;    // шрифт 5x7 + 1px между знаками
 
 int bootY = BODY_TOP;  // текущая Y для boot-сообщений (в синей зоне)
 
 // ── Журнал событий ──────────────────────────────────
 // Вторая страница экрана: последние события, инициированные прошивкой (питание
 // модема, перезагрузка ESP, команды), и то, что сообщил сам модем (строки "M:...").
-// Экран чередует «Статус» и «События»; новое событие сразу показывает журнал.
+// Страницы переключает кнопка BOOT; новое событие на время показывает журнал.
 #ifndef EVENT_HOLD_MS
 #define EVENT_HOLD_MS   15000   // сколько держать журнал после нового события
 #endif
-#ifndef PAGE_STATUS_MS
-#define PAGE_STATUS_MS  6000    // чередование страниц без новых событий
-#endif
-#ifndef PAGE_EVENTS_MS
-#define PAGE_EVENTS_MS  4000
-#endif
 
-#define EVT_N      4            // строк журнала (столько помещается в синей зоне)
+#define EVT_N      8            // строк журнала: страница целиком, 8 строк по 8px
 #define EVT_TEXT   16           // 15 символов текста: "мм:сс " + 15 = 21 знак = ширина экрана
-#define EVT_MAGIC  0x45565431UL
+#define EVT_MAGIC  0x45565432UL // меняется вместе с раскладкой RTC-журнала
 
 struct DisplayEvent {
     uint32_t sec;               // uptime на момент события
@@ -115,12 +68,12 @@ RTC_NOINIT_ATTR uint32_t evtCount;
 RTC_NOINIT_ATTR uint32_t evtMagic;
 
 enum DisplayPage { PAGE_STATUS, PAGE_EVENTS };
-DisplayPage displayPage    = PAGE_STATUS;
-uint32_t    pageSinceMs    = 0;
-uint32_t    pageHoldMs     = PAGE_STATUS_MS;
-bool        displayBooting = true;   // пока идёт boot-экран, события только копятся
+DisplayPage userPage       = PAGE_STATUS;  // выбранная кнопкой
+uint32_t    eventShowMs    = 0;            // когда событие вывело журнал (0 — не выводило)
+bool        displayBooting = true;         // пока идёт boot-экран, события только копятся
 
 void displayEvents();
+void displayStatus();
 
 // ── Хелперы ─────────────────────────────────────────
 
@@ -135,32 +88,82 @@ int rssiToPercent(int rssi) {
     return pct;
 }
 
-void drawHeader(const char* text) {
-    // Жёлтый заголовок во всю жёлтую зону (0..15):
-    //   слева  — имя шлюза, справа — иконка WiFi + сигнал в %.
-    // Всё чёрным по сплошной жёлтой заливке; нижняя кромка на стыке (y=16).
+// Ширина текста шрифтом 1x в пикселях (без пустого столбца после последнего знака).
+int textWidth(const char* s) {
+    int n = strlen(s);
+    return n ? n * CHAR_W - 1 : 0;
+}
+
+// Строки статуса: метка из 5 знаков ("WIFI:"), значения — одной колонкой с x=36,
+// статус прижат вправо.
+static const int VALUE_X = 6 * CHAR_W;
+
+// Значение обрезается, чтобы между ним и статусом осталось не меньше 3px.
+void drawRow(int y, const char* label, const char* value, const char* status) {
+    oled.setCursor(0, y);
+    oled.print(label);
+    int valueX = VALUE_X;
+    int statusX = OLED_WIDTH - textWidth(status);
+    int room = (statusX - 3 - valueX + 1) / CHAR_W;  // сколько знаков значения влезает
+    if (room > 0) {
+        char buf[22];
+        snprintf(buf, sizeof(buf), "%.*s", room < 21 ? room : 21, value);
+        oled.setCursor(valueX, y);
+        oled.print(buf);
+    }
+    oled.setCursor(statusX, y);
+    oled.print(status);
+}
+
+// Полужирный текст: каждый знак рисуется дважды со сдвигом на 1px,
+// шаг 7px (пробел — 4px). Возвращает ширину; draw=false — только измерить.
+int drawBold(int x, int y, const char* s, bool draw = true) {
+    int cx = x;
+    for (const char* p = s; *p; p++) {
+        if (*p == ' ') { cx += 4; continue; }
+        if (draw) {
+            oled.drawChar(cx,     y, *p, SSD1306_WHITE, SSD1306_WHITE, 1);
+            oled.drawChar(cx + 1, y, *p, SSD1306_WHITE, SSD1306_WHITE, 1);
+        }
+        cx += 7;
+    }
+    return cx - x - 1;
+}
+
+// Сколько времени назад: 15s / 12m / 3h / 2d.
+void formatAgo(uint32_t sec, char* buf, size_t n) {
+    unsigned long s = sec;
+    if (s < 60)         snprintf(buf, n, "%lus", s);
+    else if (s < 3600)  snprintf(buf, n, "%lum", s / 60);
+    else if (s < 86400) snprintf(buf, n, "%luh", s / 3600);
+    else                snprintf(buf, n, "%lud", s / 86400);
+}
+
+// Счётчик для экрана: до 1000 как есть, дальше 1k..999k.
+void formatCount(uint32_t v, char* buf, size_t n) {
+    if (v < 1000) snprintf(buf, n, "%lu", (unsigned long)v);
+    else          snprintf(buf, n, "%luk", (unsigned long)(v / 1000));
+}
+
+void drawHeader() {
+    // Инверсная строка во всю жёлтую зону (0..15): слева имя шлюза, справа версия
+    // прошивки. Имя обрезается, если не помещается перед версией.
     int y = (HEADER_H - 8) / 2;   // вертикальный центр 8px строки → y=4
 
     oled.fillRect(0, 0, OLED_WIDTH, HEADER_H, SSD1306_WHITE);
     oled.setTextColor(SSD1306_BLACK);
 
-    // Слева: имя шлюза
+    char ver[15];
+    snprintf(ver, sizeof(ver), "%s", FW_VERSION);
+    int verX = OLED_WIDTH - 2 - textWidth(ver);
+    oled.setCursor(verX, y);
+    oled.print(ver);
+
+    int room = (verX - 2 - CHAR_W) / CHAR_W;   // знаков имени: x=2 и пробел до версии
+    char name[22];
+    snprintf(name, sizeof(name), "%.*s", room > 0 ? (room < 21 ? room : 21) : 0, cfg.name.c_str());
     oled.setCursor(2, y);
-    oled.print(text);
-
-    // Справа: сигнал в % по правому краю (или "--", если WiFi не подключён)
-    char pct[6];
-    if (WiFi.status() == WL_CONNECTED) {
-        snprintf(pct, sizeof(pct), "%d%%", rssiToPercent(WiFi.RSSI()));
-    } else {
-        snprintf(pct, sizeof(pct), "--");
-    }
-    int pctX = OLED_WIDTH - 2 - (int)strlen(pct) * 6;
-    oled.setCursor(pctX, y);
-    oled.print(pct);
-
-    // Иконка WiFi слева от процентов (чёрным по жёлтому)
-    oled.drawBitmap(pctX - 10, y, icon_wifi, 8, 8, SSD1306_BLACK);
+    oled.print(name);
 
     oled.setTextColor(SSD1306_WHITE);
 }
@@ -186,23 +189,63 @@ void formatStamp(uint32_t sec, char* buf, size_t n) {
     else                 snprintf(buf, n, "%lud", s / 86400);
 }
 
-// Нижняя строка обеих страниц: uptime + свободная куча.
+// Нижняя строка статус-страницы: uptime + свободная куча.
 void drawFooter() {
-    drawSeparator(53);
-    oled.drawBitmap(0, 55, icon_clock, 8, 8, SSD1306_WHITE);
+    drawSeparator(54);
+    oled.drawBitmap(0, 56, icon_clock, 8, 8, SSD1306_WHITE);
 
     char uptimeBuf[24];
     uint32_t sec = (millis() - startTime) / 1000;
     formatUptime(sec, uptimeBuf);
-    oled.setCursor(10, 55);
+    oled.setCursor(10, 56);
     oled.print(uptimeBuf);
 
     // Heap по правому краю в KB
     char heapBuf[12];
     snprintf(heapBuf, sizeof(heapBuf), "%luKB", (unsigned long)(ESP.getFreeHeap() / 1024));
-    int heapX = OLED_WIDTH - strlen(heapBuf) * 6;
-    oled.setCursor(heapX, 55);
+    oled.setCursor(OLED_WIDTH - textWidth(heapBuf), 56);
     oled.print(heapBuf);
+}
+
+// ── Страницы ─────────────────────────────────────────
+
+// Что показывать сейчас: журнал после свежего события, иначе выбранное кнопкой.
+DisplayPage visiblePage() {
+    if (eventShowMs != 0) {
+        if (millis() - eventShowMs < EVENT_HOLD_MS) return PAGE_EVENTS;
+        eventShowMs = 0;
+    }
+    return userPage;
+}
+
+void displayRedraw() {
+    if (visiblePage() == PAGE_EVENTS) displayEvents();
+    else displayStatus();
+}
+
+// Кнопка: переключить страницу (если журнал выведен событием — вернуться к статусу).
+void displayNextPage() {
+    if (displayBooting) return;
+    userPage = (visiblePage() == PAGE_STATUS) ? PAGE_EVENTS : PAGE_STATUS;
+    eventShowMs = 0;
+    displayRedraw();
+}
+
+// Опрос кнопки BOOT из loop(): нажатие засчитывается после 30 мс устойчивого
+// низкого уровня, следующее — только после отпускания.
+void displayButtonPoll() {
+    static bool     stable    = HIGH;
+    static bool     last      = HIGH;
+    static uint32_t changedMs = 0;
+    bool now = digitalRead(PAGE_BUTTON_PIN);
+    if (now != last) {
+        last = now;
+        changedMs = millis();
+    }
+    if (now != stable && millis() - changedMs >= 30) {
+        stable = now;
+        if (stable == LOW) displayNextPage();
+    }
 }
 
 // ── Функции дисплея ─────────────────────────────────
@@ -217,9 +260,7 @@ void displayLogEvent(const char* text) {
     if (evtCount < EVT_N) evtCount++;
 
     if (displayBooting) return;
-    displayPage = PAGE_EVENTS;
-    pageSinceMs = millis();
-    pageHoldMs  = EVENT_HOLD_MS;
+    eventShowMs = millis() | 1;   // 0 зарезервирован под «не выводило»
     displayEvents();
 }
 
@@ -233,6 +274,10 @@ void displayInit() {
     }
     for (int i = 0; i < EVT_N; i++) evtLog[i].text[EVT_TEXT - 1] = '\0';
 
+    // Кнопка BOOT (GPIO0): на плате уже есть подтяжка к 3.3 В, нажатие — к земле.
+    // Держать её при сбросе нельзя — ESP уйдёт в режим прошивки.
+    pinMode(PAGE_BUTTON_PIN, INPUT_PULLUP);
+
     Wire.begin(OLED_SDA, OLED_SCL);
 
     if (!oled.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
@@ -244,8 +289,8 @@ void displayInit() {
     oled.setTextSize(1);
     oled.setTextColor(SSD1306_WHITE);
 
-    // Заголовок с именем шлюза на всю жёлтую зону
-    drawHeader(cfg.name.c_str());
+    // Заголовок с именем шлюза и версией на всю жёлтую зону
+    drawHeader();
 
     oled.display();
     Serial.println("[OLED] Init OK");
@@ -272,98 +317,91 @@ void displayBootReady() {
     oled.setCursor(0, bootY + 3);
     oled.print("Ready!");
 
-    // Версия прошивки по правому краю (обрезаем, чтобы не наехать на "Ready!")
-    char ver[15];
-    snprintf(ver, sizeof(ver), "%s", FW_VERSION);
-    oled.setCursor(OLED_WIDTH - (int)strlen(ver) * 6, bootY + 3);
-    oled.print(ver);
-
     oled.display();
 
     // Загрузка окончена: дальше события рисуются сразу; первым показываем журнал
     // (в нём причина старта ESP и то, что прошивка делала с модемом при загрузке).
     displayBooting = false;
-    displayPage = PAGE_EVENTS;
-    pageSinceMs = millis();
-    pageHoldMs  = EVENT_HOLD_MS;
+    eventShowMs = millis() | 1;
 }
 
-// ── Макет статус-экрана ─────────────────────────────
-// Заголовок (жёлтая зона) несёт имя шлюза + сигнал WiFi; синяя зона — остальное.
-// Стык (y=16) не пересекает ни один элемент.
+// ── Макет статус-страницы ───────────────────────────
+// Стык цветов (y=16) не пересекает ни один элемент.
 //
-//  y= 0..15 (16px) gate-Alena        📶 66%   ЖЁЛТЫЙ заголовок (== жёлтая зона)
+//  y= 0..15  gate-Yauheni        v1.0.2   инверсный заголовок (== жёлтая зона)
 //  ── стык цветов на y=16 ──
-//  y=20 (8px)  ☁  10.9.7.20           OK    MQTT   (синяя зона)
-//  y=31 (1px)  ──────────────────────────    разделитель
-//  y=35 (16px) 📱 SMS: 12/0                 шрифт 2x
-//  y=53 (1px)  ──────────────────────────    разделитель
-//  y=55 (8px)  🕐 2d 05:32:10       234KB   uptime + heap → до y=62
+//  y=18      WIFI: HomeNet           66%  сигнал или "off"
+//  y=27      MQTT: 10.9.7.15          OK  или "off"
+//  y=36      GATW: AT                12s  модем отвечает, последний ответ N назад;
+//                                         "off" — выключен командой, "--" — ещё не отвечал
+//  y=45      SMS : 12 ok / 3 q            полужирным: передано в MQTT / ждут на SIM
+//  y=54      ──────────────────────────   разделитель
+//  y=56      🕐 2d 05:32:10        234KB  uptime + heap → до y=63
 
 void displayStatus() {
     oled.clearDisplay();
     oled.setTextSize(1);
     oled.setTextColor(SSD1306_WHITE);
 
-    // ── Заголовок: имя шлюза + WiFi (вся жёлтая зона 0..15) ──
-    drawHeader(cfg.name.c_str());
+    drawHeader();
 
-    // ── MQTT (y=20, синяя зона, шрифт 1x) ──
-    oled.drawBitmap(0, 20, icon_mqtt, 8, 8, SSD1306_WHITE);
-    {
-        char line[22];
-        const char* status = mqtt.connected() ? "OK" : "OFF";
-        snprintf(line, sizeof(line), "%-15.15s %s", cfg.mqttHost.length() ? cfg.mqttHost.c_str() : "not set", status);
-        oled.setCursor(10, 20);
-        oled.print(line);
+    char status[12];
+
+    // ── WiFi: сеть и сигнал ──
+    if (WiFi.status() == WL_CONNECTED) snprintf(status, sizeof(status), "%d%%", rssiToPercent(WiFi.RSSI()));
+    else snprintf(status, sizeof(status), "off");
+    drawRow(18, "WIFI:", cfg.wifiSsid.length() ? cfg.wifiSsid.c_str() : "not set", status);
+
+    // ── MQTT: адрес брокера (без порта) ──
+    drawRow(27, "MQTT:", cfg.mqttHost.length() ? cfg.mqttHost.c_str() : "not set",
+            mqtt.connected() ? "OK" : "off");
+
+    // ── Модем: отвечает ли и сколько назад прислал последний байт ──
+    if (!modemEnabled) {
+        drawRow(36, "GATW:", "off", "");
+    } else if (modemSeenMs == 0) {
+        drawRow(36, "GATW:", "--", "");
+    } else {
+        formatAgo((millis() - modemSeenMs) / 1000, status, sizeof(status));
+        drawRow(36, "GATW:", "AT", status);
     }
 
-    // ── Разделитель (y=31) ──
-    drawSeparator(31);
-
-    // ── SMS крупным шрифтом (y=35, 16px, шрифт 2x) ──
-    oled.drawBitmap(0, 35, icon_sim16, 16, 16, SSD1306_WHITE);
+    // ── SMS: передано в MQTT / ждут на SIM — полужирным, если влезает ──
     {
-        oled.setTextSize(2);
-        char line[11];
-        if (smsForwarded >= 1000) {
-            // Компактный формат для больших чисел
-            snprintf(line, sizeof(line), "%luK/%lu", smsForwarded / 1000, smsPending);
+        char ok[8], queued[8], value[24];
+        formatCount(smsForwarded, ok, sizeof(ok));
+        formatCount(smsPending, queued, sizeof(queued));
+        snprintf(value, sizeof(value), "%s ok / %s q", ok, queued);
+        if (VALUE_X + drawBold(0, 45, value, false) <= OLED_WIDTH) {
+            drawBold(0, 45, "SMS :");   // кончается на x=31, значение — с той же колонки x=36
+            drawBold(VALUE_X, 45, value);
         } else {
-            snprintf(line, sizeof(line), "SMS:%lu/%lu", smsForwarded, smsPending);
+            drawRow(45, "SMS :", value, "");
         }
-        // Центрируем текст в оставшемся пространстве (от x=18 до x=128)
-        int textWidth = strlen(line) * 12;  // шрифт 2x = 12px на символ
-        int x = 18 + (110 - textWidth) / 2;
-        if (x < 18) x = 18;
-        oled.setCursor(x, 35);
-        oled.print(line);
-        oled.setTextSize(1);  // вернуть шрифт
     }
 
-    // ── Разделитель (y=53) + Uptime + Heap (y=55, 8px, шрифт 1x) ──
     drawFooter();
-
     oled.display();
 }
 
 // ── Макет страницы «События» ────────────────────────
-//  y= 0..15    gate-Alena        📶 66%   тот же жёлтый заголовок
-//  y=18..52    00:00 boot: power-on       4 строки по 9px, новые снизу;
-//              00:02 modem pwr cycle      слева uptime события, "M:" — сообщил модем
-//              00:08 modem init OK
-//              00:31 M:RDY
-//  y=53/55     ── 🕐 00:00:42      234KB   тот же низ: uptime «сейчас» для сравнения
+// Вся страница под журнал: 8 строк по 8px, новые снизу; слева uptime события,
+// "M:" — сообщил модем. Две строки в жёлтой зоне, шесть — в синей (с y=17).
+//
+//  y= 0      00:00 boot: power-on
+//  y= 8      00:00 modem pwr cycle
+//  ── стык цветов на y=16 ──
+//  y=17..57  00:05 modem init OK ...
+
+static const int EVT_Y[EVT_N] = {0, 8, 17, 25, 33, 41, 49, 57};
 
 void displayEvents() {
     oled.clearDisplay();
     oled.setTextSize(1);
     oled.setTextColor(SSD1306_WHITE);
 
-    drawHeader(cfg.name.c_str());
-
     if (evtCount == 0) {
-        oled.setCursor(0, BODY_TOP);
+        oled.setCursor(0, 0);
         oled.print("no events");
     }
     for (uint32_t i = 0; i < evtCount; i++) {
@@ -372,21 +410,14 @@ void displayEvents() {
         formatStamp(e.sec, stamp, sizeof(stamp));
         char line[24];
         snprintf(line, sizeof(line), "%-5.5s %s", stamp, e.text);
-        oled.setCursor(0, BODY_TOP + i * 9);
+        oled.setCursor(0, EVT_Y[i]);
         oled.print(line);
     }
 
-    drawFooter();
     oled.display();
 }
 
-// Перерисовка экрана из loop(): чередует страницы «Статус» и «События».
+// Перерисовка экрана из loop().
 void displayTick() {
-    if (millis() - pageSinceMs >= pageHoldMs) {
-        displayPage = (displayPage == PAGE_STATUS) ? PAGE_EVENTS : PAGE_STATUS;
-        pageSinceMs = millis();
-        pageHoldMs  = (displayPage == PAGE_STATUS) ? PAGE_STATUS_MS : PAGE_EVENTS_MS;
-    }
-    if (displayPage == PAGE_EVENTS) displayEvents();
-    else displayStatus();
+    displayRedraw();
 }

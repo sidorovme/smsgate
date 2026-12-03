@@ -77,6 +77,9 @@
 #ifndef DISPLAY_UPDATE_MS
 #define DISPLAY_UPDATE_MS  1000
 #endif
+#ifndef PAGE_BUTTON_PIN
+#define PAGE_BUTTON_PIN    0      // кнопка BOOT на плате: переключает страницы экрана
+#endif
 
 // ── Таймауты (мс) ─────────────────────────────────────
 #ifndef AT_TIMEOUT

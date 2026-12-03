@@ -23,6 +23,7 @@ uint32_t smsPending    = 0;
 String   lastError     = "";
 bool     sim900Ok      = false;
 bool     modemEnabled  = true;   // false — модем выключен командой modem-off (хранится в NVS)
+uint32_t modemSeenMs   = 0;      // millis() последнего байта от модема (0 — ещё не отвечал)
 Preferences prefs;
 uint32_t startTime     = 0;
 uint32_t lastPollMs    = 0;
@@ -172,6 +173,12 @@ void handleSimLine(const String& line);
 
 // ── Утилиты AT-команд ──────────────────────────────────
 
+// Прочитать байт от модема и отметить, что он жив (строка «Modem seen» на экране).
+int simRead() {
+    modemSeenMs = millis();
+    return simSerial.read();
+}
+
 // Отправить AT-команду и получить ответ.
 // Возвращает полный ответ модуля (до таймаута или до "OK"/"ERROR").
 String sendAT(const String& cmd, uint32_t timeout = AT_TIMEOUT) {
@@ -180,7 +187,7 @@ String sendAT(const String& cmd, uint32_t timeout = AT_TIMEOUT) {
     uint32_t start = millis();
     while (millis() - start < timeout) {
         while (simSerial.available()) {
-            char c = simSerial.read();
+            char c = simRead();
             response += c;
         }
         if (response.indexOf("OK") != -1 || response.indexOf("ERROR") != -1) {
@@ -555,7 +562,7 @@ void handleSimLine(const String& line) {
 
 void processSIMData() {
     while (simSerial.available()) {
-        char c = simSerial.read();
+        char c = simRead();
         if (c == '\n') {
             simBuffer.trim();
             if (simBuffer.length() > 0) handleSimLine(simBuffer);
@@ -672,7 +679,7 @@ bool waitModem(String& buf, uint32_t timeoutMs, Cond done) {
     uint32_t start = millis();
     while (millis() - start < timeoutMs) {
         esp_task_wdt_reset();
-        while (simSerial.available()) buf += (char)simSerial.read();
+        while (simSerial.available()) buf += (char)simRead();
         if (done(buf)) return true;
         mqtt.loop(); // keep-alive во время долгого ожидания
         delay(10);
@@ -1299,6 +1306,7 @@ void setup() {
 void loop() {
     esp_task_wdt_reset();
     consolePoll();
+    displayButtonPoll();  // кнопка BOOT — переключение страниц экрана
 
     ensureWiFi();
     ensureMQTT();
