@@ -17,6 +17,8 @@ struct Topics {
     String forward;        // управление переадресацией звонков (JSON)
     String forwardResult;  // состояние переадресации
     String debug;          // диагностические строки (не retained)
+    String ota;            // команда обновления прошивки (JSON, см. ota.h)
+    String otaResult;      // ход и итог обновления
 };
 
 Topics topics;
@@ -34,4 +36,6 @@ void buildTopics(const String& base) {
     topics.forward       = base + "/forward";
     topics.forwardResult = base + "/forward-result";
     topics.debug         = base + "/debug";
+    topics.ota           = base + "/ota";
+    topics.otaResult     = base + "/ota-result";
 }

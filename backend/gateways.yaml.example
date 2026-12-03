@@ -1,6 +1,12 @@
 mqtt:
   broker: "192.168.1.2"
   port: 1883
+  # username: "backend"        # если брокер требует логин
+  # password: "secret"
+
+# Обновление прошивки командой /update: релизы fw-v* этого репозитория (см. README)
+firmware_repo: "sidorovme/smsgate"
+ota_timeout_sec: 600           # скачивание + перезагрузка + подтверждение новой версии
 
 db_path: "sms.db"
 multipart_timeout_sec: 300
@@ -20,8 +26,8 @@ alert_recover_hold_sec: 30     # сколько шлюз должен быть �
 
 # Каждый шлюз — один параметр mqtt_base; все топики строятся от него:
 #   <mqtt_base>/incoming, /status, /availability, /cmd, /send, /send-result,
-#   /report, /ussd, /ussd-result, /forward, /forward-result, /debug
-# В прошивке то же значение задаётся в config.h: #define MQTT_BASE "sms/gate-1".
+#   /report, /ussd, /ussd-result, /forward, /forward-result, /ota, /ota-result, /debug
+# В прошивке то же значение — настройка mqtt_base (консоль: set mqtt_base sms/gate-1).
 gateways:
   - name: "gate-1"
     mqtt_base: "sms/gate-1"

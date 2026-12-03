@@ -10,6 +10,7 @@
 #include "settings.h"
 #include "topics.h"
 #include "display.h"
+#include "ota.h"
 
 // ── Глобальные переменные ──────────────────────────────
 HardwareSerial simSerial(2);
@@ -384,8 +385,10 @@ void ensureMQTT() {
         mqtt.subscribe(topics.send.c_str(), 1);
         mqtt.subscribe(topics.ussd.c_str(), 1);
         mqtt.subscribe(topics.forward.c_str(), 1);
+        mqtt.subscribe(topics.ota.c_str(), 1);
         flushDbg();
         dbg("MQTT connected, fw=%s wifi_rssi=%d", FW_VERSION, WiFi.RSSI());
+        otaOnMqttConnected();  // подтвердить новую прошивку, сообщить итог обновления
         Serial.printf("[MQTT] Subscribed to %s, %s\n", topics.cmd.c_str(), topics.send.c_str());
         publishStatus();
     } else {
@@ -1062,6 +1065,7 @@ void publishStatus() {
 
     JsonDocument doc;
     doc["fw_version"]    = FW_VERSION;
+    doc["ota"]           = true;   // прошивка умеет обновляться по <base>/ota
     doc["uptime_sec"]    = (millis() - startTime) / 1000;
     doc["wifi_rssi"]     = WiFi.RSSI();
     doc["wifi_ip"]       = WiFi.localIP().toString();
@@ -1172,6 +1176,10 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
         enqueueUssd(payload, length);
         return;
     }
+    if (strcmp(topic, topics.ota.c_str()) == 0) {
+        enqueueOta(payload, length);
+        return;
+    }
 
     String cmd;
     cmd.reserve(length);
@@ -1210,6 +1218,8 @@ void setup() {
     Serial.printf("\n=== SMS Gateway starting, fw %s ===\n", FW_VERSION);
 
     // Настройки из NVS (при первом старте — перенос из config.h) и дерево топиков
+    prefs.begin("smsgate", false);  // состояние: модем выкл., незавершённое OTA
+    otaInit();
     int seeded = settingsLoad();
     buildTopics(cfg.mqttBase);
     Serial.printf("[CFG] name=%s base=%s broker=%s:%u wifi=%s\n",
@@ -1245,7 +1255,6 @@ void setup() {
     // SIM900 — включить питание модема
     // Всегда с power cycle: после программной перезагрузки ESP32 зависший модем
     // иначе остаётся без сброса и не отвечает на AT (цикл перезагрузок).
-    prefs.begin("smsgate", false);
     modemEnabled = prefs.getBool("modem_on", true);
     pinMode(SIM_POWER_PIN, OUTPUT);
     simPower(false);  // UART поднимается в simPower(true), вместе с питанием
@@ -1332,6 +1341,10 @@ void loop() {
         ussdQueue.erase(ussdQueue.begin());
         processUssdJob(job);
     }
+
+    // Обновление прошивки: скачать поставленное; новая прошивка без MQTT — откатиться
+    otaProcess();
+    otaCheckConfirmTimeout();
 
     // Периодический опрос неотправленных SMS
     if (modemEnabled && millis() - lastPollMs > POLL_INTERVAL_MS) {

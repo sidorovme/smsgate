@@ -162,6 +162,7 @@ BOT_COMMANDS = [
     {"command": "reset_modem", "description": "Перезапустить модем"},
     {"command": "modem_off", "description": "Выключить модем"},
     {"command": "modem_on", "description": "Включить модем"},
+    {"command": "update", "description": "Обновить прошивку шлюза"},
     {"command": "help", "description": "Список команд"},
 ]
 

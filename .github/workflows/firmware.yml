@@ -1,0 +1,91 @@
+name: Firmware
+
+# Тег fw-vX.Y.Z → сборка общей прошивки (без config.h) и GitHub Release с файлами:
+#   smsgate-fw-vX.Y.Z.bin  — образ приложения для OTA
+#   firmware.json          — {version, file, sha256, size}; бэкенд (/update) берёт отсюда хеш
+# PR и пуш в embedded/ — только проверка, что прошивка собирается.
+
+on:
+  push:
+    tags: ["fw-v*"]
+    branches: [main]
+    paths:
+      - "embedded/**"
+      - ".github/workflows/firmware.yml"
+  pull_request:
+    paths:
+      - "embedded/**"
+      - ".github/workflows/firmware.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write   # создание релиза
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            embedded/.pio/libdeps
+          key: pio-${{ runner.os }}-${{ hashFiles('embedded/platformio.ini') }}
+
+      - name: Install PlatformIO
+        run: pip install platformio
+
+      - name: Version
+        id: ver
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/fw-v* ]]; then
+            echo "version=${GITHUB_REF_NAME#fw-}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=ci-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build
+        env:
+          FW_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          test ! -e embedded/src/config.h   # общая прошивка: настройки устройства только в NVS
+          pio run -d embedded
+
+      - name: Package
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          mkdir dist
+          file="smsgate-fw-${VERSION}.bin"
+          cp embedded/.pio/build/esp32dev/firmware.bin "dist/$file"
+          python3 - "$VERSION" "$file" <<'EOF'
+          import hashlib, json, os, sys
+          version, file = sys.argv[1], sys.argv[2]
+          data = open(f"dist/{file}", "rb").read()
+          manifest = {"version": version, "file": file,
+                      "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+          json.dump(manifest, open("dist/firmware.json", "w"), indent=2)
+          print(manifest)
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ steps.ver.outputs.version }}
+          path: dist/
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/fw-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "Firmware $VERSION" \
+            --notes "Обновление шлюзов: команда /update в Telegram-боте." \
+            --generate-notes

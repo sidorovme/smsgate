@@ -9,6 +9,9 @@ services:
       TZ: Europe/Minsk
       MQTT_BROKER: "192.168.1.2"
       MQTT_PORT: "1883"
+      # MQTT_USERNAME: "backend"             # если брокер требует логин
+      # MQTT_PASSWORD: "secret"
+      # FIRMWARE_REPO: "sidorovme/smsgate"   # откуда /update берёт релизы прошивки (fw-v*)
       GATEWAY_1_NAME: "gate-yauheni"
       GATEWAY_1_MQTT_BASE: "sms/gate-yauheni"
       GATEWAY_1_TELEGRAM_BOT_TOKEN: "123456:ABC-DEF..."

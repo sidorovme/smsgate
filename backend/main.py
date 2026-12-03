@@ -17,6 +17,7 @@ import paho.mqtt.client as mqtt
 
 import config
 import db
+import firmware
 import health
 import pdu_encoder
 import pdu_parser
@@ -73,6 +74,9 @@ _ussd_pending = {}  # id -> gateway name (ждём ответ шлюза)
 _ussd_id = int(time.time()) % 1_000_000_000
 USSD_RE = re.compile(r"^[0-9*#+]{1,64}$")
 
+_ota_pending = {}  # id -> (gateway name, целевая версия, версия до обновления)
+VERSION_RE = re.compile(r"^(fw-)?v[0-9][0-9A-Za-z.\-]{0,30}$")
+
 HELP = (
     "/send <code>+375291234567 текст</code> — отправить SMS\n"
     "/ussd <code>*101#</code> — USSD-запрос (<code>/ussd cancel</code> закрывает сессию)\n"
@@ -81,7 +85,9 @@ HELP = (
     "/reboot — перезагрузить шлюз\n"
     "/reset_modem — перезапустить модем\n"
     "/modem_off — выключить модем (SIM не в сети, SMS/USSD не работают)\n"
-    "/modem_on — включить модем"
+    "/modem_on — включить модем\n"
+    "/update — обновить прошивку до последнего релиза "
+    "(<code>/update v1.2.0</code> — конкретная версия)"
 )
 
 
@@ -100,6 +106,7 @@ def on_connect(client, userdata, flags, reason_code, properties):
             + list(config.DEBUG_TOPICS)
             + list(config.USSD_RESULT_TOPICS)
             + list(config.FORWARD_RESULT_TOPICS)
+            + list(config.OTA_RESULT_TOPICS)
         ):
             log.info("MQTT subscribing to %s", topic)
             client.subscribe(topic)
@@ -221,6 +228,8 @@ def handle_command(gateway, text):
         handle_control_command(gateway, "modem-off")
     elif cmd in ("/modem_on", "/modem-on"):
         handle_control_command(gateway, "modem-on")
+    elif cmd == "/update":
+        handle_update_command(gateway, parts[1] if len(parts) > 1 else None)
     elif cmd in ("/help", "/start"):
         _reply(gateway, HELP)
 
@@ -519,6 +528,111 @@ def handle_forward_result(topic, msg):
                      f"{header} — <b>{telegram.escape_html(gateway['name'])}</b>\n" + "\n".join(lines))
 
 
+def handle_update_command(gateway, version):
+    """Handle '/update' (latest release) or '/update v1.2.0': OTA via <base>/ota."""
+    global _ussd_id
+    esc = telegram.escape_html
+    name = esc(gateway["name"])
+    if version is not None and not VERSION_RE.match(version):
+        _reply(gateway, "Использование: <code>/update</code> или <code>/update v1.2.0</code>")
+        return
+    if _availability.get(gateway["availability_topic"]) != "online":
+        _reply(gateway, f"❌ <b>{name}</b> недоступен (offline). Повторите позже.")
+        return
+
+    cached = _status_cache.get(gateway["status_topic"])
+    st = cached[1] if cached else {}
+    current = str(st.get("fw_version") or "?")
+    if not st.get("ota"):
+        _reply(gateway, f"❌ Прошивка <b>{name}</b> (<code>{esc(current)}</code>) не умеет "
+                        "обновляться по воздуху — один раз обновите её по USB.")
+        return
+    with _send_lock:
+        busy = any(p[0] == gateway["name"] for p in _ota_pending.values())
+    if busy:
+        _reply(gateway, f"⏳ Обновление <b>{name}</b> уже идёт.")
+        return
+
+    try:
+        rel = firmware.find_release(version)
+    except firmware.FirmwareError as e:
+        _reply(gateway, f"❌ Не нашёл прошивку: {esc(str(e))}")
+        return
+    if rel["version"] == current:
+        _reply(gateway, f"✅ На <b>{name}</b> уже стоит <code>{esc(current)}</code>.")
+        return
+
+    with _send_lock:
+        _ussd_id += 1
+        req_id = _ussd_id
+    payload = {"id": req_id, "version": rel["version"], "url": rel["url"],
+               "sha256": rel["sha256"], "size": rel["size"]}
+    info = _client.publish(gateway["ota_topic"], json.dumps(payload), qos=1)
+    if info.rc != mqtt.MQTT_ERR_SUCCESS:
+        _reply(gateway, "❌ Не удалось передать команду шлюзу (MQTT).")
+        return
+
+    log.info("OTA #%d %s: %s -> %s", req_id, gateway["name"], current, rel["version"])
+    with _send_lock:
+        _ota_pending[req_id] = (gateway["name"], rel["version"], current)
+    _progress_start(("ota", req_id), gateway,
+                    f"⏳ Обновляю <b>{name}</b>: <code>{esc(current)}</code> → "
+                    f"<code>{esc(rel['version'])}</code>")
+
+    def on_timeout():
+        with _send_lock:
+            pending = _ota_pending.pop(req_id, None)
+        if pending is not None:
+            _progress_update(("ota", req_id), gateway,
+                             f"❌ Нет итога обновления <b>{name}</b> до "
+                             f"<code>{esc(rel['version'])}</code>. Проверьте /status.")
+
+    timer = threading.Timer(config.OTA_TIMEOUT_SEC, on_timeout)
+    timer.daemon = True
+    timer.start()
+
+
+def handle_ota_result(topic, msg):
+    """Progress and outcome of a firmware update reported by the gateway."""
+    gateway = config.OTA_RESULT_TOPICS.get(topic)
+    if gateway is None:
+        return
+
+    result = json.loads(msg.payload.decode())
+    req_id = int(result.get("id", 0))
+    status = result.get("status")
+    final = status in ("done", "rolled_back", "error")
+    with _send_lock:
+        pending = _ota_pending.pop(req_id, None) if final else _ota_pending.get(req_id)
+    if pending is None:
+        log.info("OTA result for unknown/finished #%s: %s", req_id, status)
+        return
+
+    esc = telegram.escape_html
+    name = esc(gateway["name"])
+    target, before = esc(pending[1]), esc(pending[2])
+    running = esc(str(result.get("running", "?")))
+    log.info("OTA #%d %s: %s %s", req_id, gateway["name"], status, result.get("error", ""))
+    key = ("ota", req_id)
+
+    if status == "progress":
+        _progress_update(key, gateway, f"⬇️ <b>{name}</b>: скачиваю <code>{target}</code> — "
+                                       f"{int(result.get('progress', 0))}%", final=False)
+    elif status == "rebooting":
+        _progress_update(key, gateway, f"🔄 <b>{name}</b>: <code>{target}</code> загружена и "
+                                       "проверена, перезагружаюсь…", final=False)
+    elif status == "done":
+        _progress_update(key, gateway, f"✅ <b>{name}</b> обновлён: <code>{before}</code> → "
+                                       f"<code>{target}</code>")
+    elif status == "rolled_back":
+        _progress_update(key, gateway, f"⚠️ <b>{name}</b>: <code>{target}</code> не запустилась, "
+                                       f"шлюз вернулся на <code>{running}</code>")
+    elif status == "error":
+        error = esc(str(result.get("error", "неизвестная ошибка")))
+        _progress_update(key, gateway, f"❌ Обновление <b>{name}</b> до <code>{target}</code> "
+                                       f"не удалось: {error}")
+
+
 def handle_send_command(gateway, parts):
     """Handle '/send <number> <text>' (parts = text.split(None, 2))."""
     if len(parts) < 3:
@@ -656,6 +770,10 @@ def on_message(client, userdata, msg):
             handle_ussd_result(topic, msg)
             return
 
+        if topic in config.OTA_RESULT_TOPICS:
+            handle_ota_result(topic, msg)
+            return
+
         if topic in config.DEBUG_TOPICS:
             log.info("[%s] DBG %s", config.DEBUG_TOPICS[topic]["name"],
                      msg.payload.decode(errors="replace"))
@@ -748,6 +866,8 @@ def main():
     )
     client.on_connect = on_connect
     client.on_message = on_message
+    if config.MQTT_USERNAME:
+        client.username_pw_set(config.MQTT_USERNAME, config.MQTT_PASSWORD or "")
 
     _client = client
 

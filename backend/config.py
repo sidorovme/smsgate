@@ -20,13 +20,15 @@ _TUNABLES = (
     "multipart_timeout_sec", "send_max_parts", "send_rate_limit_per_min",
     "send_result_timeout_sec", "ussd_timeout_sec", "forward_timeout_sec",
     "alert_offline_after_sec", "alert_network_after_sec", "alert_recover_hold_sec",
+    "ota_timeout_sec",
 )
 
 
 def _from_env() -> dict:
     """Конфиг из переменных окружения (для Docker/TrueNAS).
 
-    MQTT_BROKER, MQTT_PORT, DB_PATH, а также числовые настройки (SEND_MAX_PARTS и т.д.).
+    MQTT_BROKER, MQTT_PORT, MQTT_USERNAME, MQTT_PASSWORD, DB_PATH, FIRMWARE_REPO,
+    а также числовые настройки (SEND_MAX_PARTS и т.д.).
     Шлюзы: GATEWAY_1_NAME, GATEWAY_1_MQTT_BASE, GATEWAY_1_TELEGRAM_BOT_TOKEN,
     GATEWAY_1_TELEGRAM_CHAT_ID, затем GATEWAY_2_* и так далее.
     """
@@ -34,8 +36,13 @@ def _from_env() -> dict:
     raw = {"mqtt": {"broker": env["MQTT_BROKER"]}, "gateways": []}
     if env.get("MQTT_PORT"):
         raw["mqtt"]["port"] = int(env["MQTT_PORT"])
+    if env.get("MQTT_USERNAME"):
+        raw["mqtt"]["username"] = env["MQTT_USERNAME"]
+        raw["mqtt"]["password"] = env.get("MQTT_PASSWORD", "")
     if env.get("DB_PATH"):
         raw["db_path"] = env["DB_PATH"]
+    if env.get("FIRMWARE_REPO"):
+        raw["firmware_repo"] = env["FIRMWARE_REPO"]
     for key in _TUNABLES:
         if env.get(key.upper()):
             raw[key] = int(env[key.upper()])
@@ -70,6 +77,12 @@ except FileNotFoundError:
 # ── MQTT ──────────────────────────────────────────────
 MQTT_BROKER = _raw["mqtt"]["broker"]
 MQTT_PORT = _raw["mqtt"].get("port", 1883)
+MQTT_USERNAME = _raw["mqtt"].get("username")       # None — без авторизации
+MQTT_PASSWORD = _raw["mqtt"].get("password")
+
+# ── Firmware updates (/update) ────────────────────────
+FIRMWARE_REPO = _raw.get("firmware_repo", "sidorovme/smsgate")  # релизы fw-v*, см. firmware.py
+OTA_TIMEOUT_SEC = _raw.get("ota_timeout_sec", 600)   # скачивание + перезагрузка + подтверждение
 
 # ── Database ─────────────────────────────────────────
 DB_PATH = _raw.get("db_path", "sms.db")
@@ -92,6 +105,7 @@ REPORT_TOPICS = {}          # <base>/report — отчёты о доставке
 USSD_RESULT_TOPICS = {}     # <base>/ussd-result — ответы на USSD-запросы
 FORWARD_RESULT_TOPICS = {}  # <base>/forward-result — состояние переадресации звонков
 DEBUG_TOPICS = {}           # <base>/debug — диагностические строки прошивки (только в журнал)
+OTA_RESULT_TOPICS = {}      # <base>/ota-result — ход и итог обновления прошивки
 BOTS = []                   # по одному на шлюз: приём команд из Telegram
 for gw in _raw["gateways"]:
     if "mqtt_topic" in gw or "mqtt_base" not in gw:
@@ -112,6 +126,7 @@ for gw in _raw["gateways"]:
         "cmd_topic": f"{base}/cmd",
         "ussd_topic": f"{base}/ussd",
         "forward_topic": f"{base}/forward",
+        "ota_topic": f"{base}/ota",
         # топики шлюза, по которым ищется его последнее состояние
         "availability_topic": f"{base}/availability",
         "status_topic": f"{base}/status",
@@ -124,6 +139,7 @@ for gw in _raw["gateways"]:
     USSD_RESULT_TOPICS[f"{base}/ussd-result"] = entry
     FORWARD_RESULT_TOPICS[f"{base}/forward-result"] = entry
     DEBUG_TOPICS[f"{base}/debug"] = entry
+    OTA_RESULT_TOPICS[f"{base}/ota-result"] = entry
     BOTS.append(entry)
 
 # ── Outgoing SMS limits ───────────────────────────────

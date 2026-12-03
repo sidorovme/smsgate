@@ -26,9 +26,15 @@ SMS-шлюз на базе ESP32 + SIM900: принимает входящие S
 smsgate/
 ├── embedded/              # Прошивка ESP32 (PlatformIO)
 │   ├── platformio.ini
+│   ├── version.py         # Версия прошивки (тег / git describe) → FW_VERSION
 │   └── src/
-│       ├── config.h       # Настройки WiFi, MQTT, SIM900
-│       └── main.cpp       # Основная логика
+│       ├── main.cpp       # Основная логика
+│       ├── settings.h     # Настройки устройства в NVS + USB-консоль
+│       ├── defaults.h     # Общие значения (пины, таймауты)
+│       ├── topics.h       # MQTT-топики от mqtt_base
+│       ├── ota.h          # Обновление по воздуху с откатом
+│       ├── display.h      # OLED: статус и журнал событий
+│       └── config.h.sample  # Необязательные начальные настройки (не в git)
 │
 ├── backend/               # Бэкенд на Python (Raspberry Pi)
 │   ├── main.py            # Точка входа, MQTT-клиент
@@ -97,11 +103,43 @@ smsgate/
 
 ### Сборка и прошивка
 
+Прошивка одна на все шлюзы: настройки устройства хранятся в NVS и переживают перепрошивку.
+
 ```bash
 cd embedded
-pio run -t upload
-pio device monitor          # просмотр логов
+pio run -t upload           # первая прошивка — по USB
+pio device monitor          # логи и консоль настроек
 ```
+
+Новое устройство настраивается в консоли (115200), значения применяются после `reboot`:
+
+```
+set wifi_ssid MyWiFi
+set wifi_pass secret
+set mqtt_host 192.168.1.2
+set mqtt_user gate          # если брокер требует логин
+set mqtt_pass secret
+set name gate-1             # по умолчанию gate-<MAC>; топики — sms/<name> (или set mqtt_base ...)
+show
+reboot
+```
+
+Вместо консоли можно положить `src/config.h` (шаблон — `config.h.sample`): при первом старте
+его значения переносятся в NVS, уже заданные ключи не перезаписываются.
+
+### Обновление по воздуху (OTA)
+
+1. Поставить тег: `git tag fw-v1.2.0 && git push origin fw-v1.2.0`.
+2. GitHub Actions (`.github/workflows/firmware.yml`) соберёт общую прошивку и создаст релиз
+   с `smsgate-fw-v1.2.0.bin` и `firmware.json` (версия, SHA-256, размер).
+3. В Telegram-боте шлюза: `/update` (последний релиз) или `/update v1.2.0`.
+
+Шлюз скачивает образ с GitHub в свободный слот, проверяет SHA-256 и перезагружается.
+Новая версия считается рабочей, только когда подключится к MQTT; иначе (или при сбое
+на старте) загрузчик возвращает предыдущую версию, бот сообщает об откате.
+Принимаются только ссылки на релизы этого репозитория (`OTA_URL_PREFIX` в `ota.h`).
+Брокер MQTT должен требовать пароль: кто может писать в `<base>/ota` и `<base>/cmd`,
+тот управляет шлюзом.
 
 ## Backend (Python)
 
