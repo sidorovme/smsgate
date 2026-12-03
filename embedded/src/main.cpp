@@ -115,6 +115,47 @@ void flushDbg() {
     dbgHead = 0;
 }
 
+// Событие прошивки (питание модема, перезагрузка ESP, команда, смена состояния сети):
+// на экран, страница «События», и в диагностику MQTT. Текст — ASCII, до 15 символов.
+void logEvent(const char* fmt, ...) {
+    char text[EVT_TEXT];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof(text), fmt, ap);
+    va_end(ap);
+
+    displayLogEvent(text);
+    dbg("EVT: %s", text);
+}
+
+// Причина последнего старта ESP32 — отличает сбой питания/watchdog от команды reboot.
+const char* resetReasonStr() {
+    switch (esp_reset_reason()) {
+        case ESP_RST_POWERON:  return "power-on";
+        case ESP_RST_EXT:      return "ext reset";
+        case ESP_RST_SW:       return "sw reset";
+        case ESP_RST_PANIC:    return "panic";
+        case ESP_RST_INT_WDT:
+        case ESP_RST_TASK_WDT:
+        case ESP_RST_WDT:      return "watchdog";
+        case ESP_RST_BROWNOUT: return "brownout";
+        case ESP_RST_DEEPSLEEP: return "deepsleep";
+        default:               return "unknown";
+    }
+}
+
+// CREG stat → короткое имя для журнала событий.
+const char* netStatName(int stat) {
+    switch (stat) {
+        case 0:  return "none";
+        case 1:  return "home";
+        case 2:  return "searching";
+        case 3:  return "denied";
+        case 5:  return "roaming";
+        default: return "unknown";
+    }
+}
+
 // Ответ модема в одну строку для лога: переводы строк → "|".
 String oneLine(String s) {
     s.replace("\r", "");
@@ -174,16 +215,99 @@ void ensureWiFi() {
     }
 }
 
+// ── Питание модема ─────────────────────────────────────
+
+// Включает/выключает питание модема вместе с линиями UART.
+// При выключенном модеме TX держим в 0, RX — вход без подтяжки: иначе 3.3 В с TX
+// ESP32 (в покое линия в «1») течёт в обесточенную плату модема через защитные
+// диоды её входа — паразитное питание и риск защёлкивания/перегрева микросхемы
+// UART на плате модема в момент подачи питания.
+void simPower(bool on) {
+    if (on) {
+        digitalWrite(SIM_POWER_PIN, HIGH);
+        delay(50);  // сначала питание, потом уровни на линиях
+        simSerial.setRxBufferSize(1024);
+        simSerial.begin(SIM_BAUD, SERIAL_8N1, SIM_RX_PIN, SIM_TX_PIN);
+        Serial.println("[SIM] Power ON");
+    } else {
+        simSerial.end();
+        pinMode(SIM_TX_PIN, OUTPUT);
+        digitalWrite(SIM_TX_PIN, LOW);
+        pinMode(SIM_RX_PIN, INPUT);
+        digitalWrite(SIM_POWER_PIN, LOW);
+        Serial.println("[SIM] Power OFF");
+    }
+}
+
 // ── SIM900 инициализация ───────────────────────────────
+
+// Ответ модема для диагностики в MQTT: только печатные ASCII (мусор с линии → '?').
+String printable(const String& s) {
+    String o;
+    for (unsigned int i = 0; i < s.length() && o.length() < 80; i++) {
+        char c = s[i];
+        if (c == '\r') continue;
+        o += (c == '\n') ? '|' : (c >= 32 && c < 127) ? c : '?';
+    }
+    return o;
+}
+
+// Ждёт ответа "OK" на штатной скорости. После подачи питания модем несколько секунд
+// грузится и регистрируется в сети и в это время может не отвечать на AT (или в
+// линии идёт мусор) — поэтому стучимся долго, прежде чем перебирать скорости.
+#ifndef SIM_READY_WAIT_MS
+#define SIM_READY_WAIT_MS 25000
+#endif
+bool waitModemReady(uint32_t timeoutMs) {
+    Serial.printf("[SIM] Waiting for modem at %d baud...\n", SIM_BAUD);
+    simSerial.updateBaudRate(SIM_BAUD);
+    delay(100);
+    while (simSerial.available()) simSerial.read();
+
+    uint32_t start = millis();
+    int attempt = 0, silent = 0;
+    while (millis() - start < timeoutMs) {
+        attempt++;
+        esp_task_wdt_reset();
+        mqtt.loop();  // keep-alive: иначе брокер рвёт связь и диагностика до него не дойдёт
+        String r = sendAT("AT", 1000);
+        if (r.indexOf("OK") != -1) {
+            dbg("Modem answered AT on try %d (%lu ms)", attempt, (unsigned long)(millis() - start));
+            return true;
+        }
+        String p = printable(r);
+        if (p.length() > 0) dbg("AT try %d, no OK: %s", attempt, p.c_str());
+        else silent++;
+        delay(500);
+    }
+    dbg("No OK at %d baud in %lu ms: %d tries, %d with no reply at all",
+        SIM_BAUD, (unsigned long)timeoutMs, attempt, silent);
+    return false;
+}
+
+// Команда настройки модема; неудачу — в диагностику (в консоли ответ виден всегда).
+bool initCmd(const String& cmd) {
+    String r = sendAT(cmd);
+    bool ok = r.indexOf("OK") != -1;
+    if (!ok) {
+        String p = printable(r);
+        dbg("Init %s FAILED: %s", cmd.c_str(), p.length() > 0 ? p.c_str() : "(no reply)");
+    }
+    return ok;
+}
 
 bool initSIM900() {
     Serial.println("[SIM] Initializing...");
+    dbg("Modem init: waiting for OK at %d baud", SIM_BAUD);
 
-    // Автоопределение скорости
+    sim900Ok = waitModemReady(SIM_READY_WAIT_MS);
+
+    // Автоопределение скорости (если на штатной модем так и не ответил)
     const long bauds[] = {115200, 57600, 38400, 19200, 9600};
     const int numBauds = sizeof(bauds) / sizeof(bauds[0]);
 
     for (int b = 0; b < numBauds && !sim900Ok; b++) {
+        esp_task_wdt_reset();
         Serial.printf("[SIM] Trying %ld baud...\n", bauds[b]);
         simSerial.updateBaudRate(bauds[b]);
         delay(100);
@@ -191,34 +315,44 @@ bool initSIM900() {
         // Очистить буфер
         while (simSerial.available()) simSerial.read();
 
+        String got;  // что модем прислал на этой скорости (для диагностики)
         for (int i = 0; i < 3; i++) {
-            if (sendATok("AT")) {
+            mqtt.loop();
+            String r = sendAT("AT");
+            if (r.indexOf("OK") != -1) {
                 Serial.printf("[SIM] Found at %ld baud\n", bauds[b]);
                 sim900Ok = true;
                 break;
             }
+            got += r;
             delay(500);
+        }
+        if (sim900Ok) {
+            dbg("Scan %ld baud: modem answered", bauds[b]);
+        } else {
+            String p = printable(got);
+            dbg("Scan %ld baud: no OK, got: %s", bauds[b], p.length() > 0 ? p.c_str() : "(no reply)");
         }
     }
 
     if (!sim900Ok) {
         Serial.println("[SIM] No response from SIM900 at any baud rate");
+        dbg("Modem init FAILED: no OK at any baud rate");
         lastError = "SIM900 no response";
         return false;
     }
 
     // Зафиксировать скорость на модуле, чтобы не было autobaud-мусора
-    String iprCmd = "AT+IPR=" + String(SIM_BAUD);
-    sendATok(iprCmd);
+    initCmd("AT+IPR=" + String(SIM_BAUD));
     simSerial.updateBaudRate(SIM_BAUD);
     delay(100);
     while (simSerial.available()) simSerial.read(); // очистить буфер
 
-    sendATok("ATE0");              // отключить эхо
-    sendATok("AT+CMGF=0");        // PDU режим
-    sendATok("AT+CSCS=\"GSM\""); // текст USSD в GSM-кодировке (UCS-2 ответы придут в hex)
-    sendATok("AT+CREG=1");         // URC +CREG: <stat> при смене регистрации (диагностика)
-    sendATok("AT+CNMI=2,1,0,1,0"); // +CMTI при новой SMS, +CDS (отчёт о доставке) напрямую
+    initCmd("ATE0");              // отключить эхо
+    initCmd("AT+CMGF=0");        // PDU режим
+    initCmd("AT+CSCS=\"GSM\""); // текст USSD в GSM-кодировке (UCS-2 ответы придут в hex)
+    initCmd("AT+CREG=1");         // URC +CREG: <stat> при смене регистрации (диагностика)
+    initCmd("AT+CNMI=2,1,0,1,0"); // +CMTI при новой SMS, +CDS (отчёт о доставке) напрямую
 
     Serial.println("[SIM] Ready");
     return true;
@@ -249,6 +383,18 @@ void ensureMQTT() {
         publishStatus();
     } else {
         Serial.printf("[MQTT] Failed, rc=%d\n", mqtt.state());
+    }
+}
+
+// Пауза с обслуживанием MQTT (и переподключением): перед перезагрузкой ESP даёт
+// накопленной диагностике уйти на брокер — после рестарта буфер dbg теряется.
+void waitWithMqtt(uint32_t ms) {
+    uint32_t start = millis();
+    while (millis() - start < ms) {
+        esp_task_wdt_reset();
+        ensureMQTT();
+        mqtt.loop();
+        delay(50);
     }
 }
 
@@ -373,6 +519,9 @@ void handleSimLine(const String& line) {
     // Остальные URC (+CREG, UNDER-VOLTAGE, RDY, Call Ready...) — в диагностику.
     if (!expectCdsPdu) {
         dbg("URC: %s", line.c_str());
+        // На экран — с пометкой "M:" (сообщил сам модем: RDY, NORMAL POWER DOWN,
+        // UNDER-VOLTAGE...). +CREG не дублируем: смену сети пишет updateNetwork().
+        if (!line.startsWith("+CREG:")) displayLogEvent(("M:" + line).c_str());
         if (line.indexOf("VOLTAGE") != -1 || line.indexOf("POWER DOWN") != -1) {
             lastError = "Modem: " + line;
         }
@@ -470,10 +619,12 @@ bool updateNetwork() {
         // но считаем подряд идущие сбои — молчащий модем перезапустит loop().
         netNoReply++;
         dbg("CREG? PARSE FAIL (%d in a row): %s", netNoReply, oneLine(r).c_str());
+        if (netNoReply <= 3) logEvent("AT no reply x%d", netNoReply);  // на 3-м — авто-сброс
         return false;
     }
     netNoReply = 0;
     netStat = r.substring(comma + 1).toInt();
+    if (netStat != oldStat) logEvent("net: %s", netStatName(netStat));
 
     if (netStat == 1 || netStat == 5) {
         String o = sendAT("AT+COPS?");
@@ -926,6 +1077,7 @@ void publishStatus() {
 // Перезагрузка ESP32 (команда reboot).
 void doReboot() {
     Serial.println("[CMD] Reboot requested");
+    logEvent("ESP reboot");
     if (mqtt.connected()) {
         mqtt.publish(MQTT_AVAILABILITY_TOPIC, "offline", true);
         mqtt.loop(); // дать библиотеке отправить сообщение перед рестартом
@@ -937,34 +1089,33 @@ void doReboot() {
 // Power cycle модема SIM900 и переинициализация (команда reset-modem).
 void resetModem() {
     Serial.println("[CMD] reset-modem: power cycling modem...");
+    logEvent("modem pwr cycle");
 
     sim900Ok = false;
     netStat = -1;
     netOperator = "";
 
-    // Выключить питание
-    digitalWrite(SIM_POWER_PIN, LOW);
-    Serial.println("[SIM] Power OFF");
+    simPower(false);
     delay(2000);
-
-    // Включить питание
-    digitalWrite(SIM_POWER_PIN, HIGH);
-    Serial.println("[SIM] Power ON");
+    simPower(true);
     delay(3000);
 
     // Переинициализировать
     while (simSerial.available()) simSerial.read();
     if (initSIM900()) {
         Serial.println("[SIM] Reset OK");
+        logEvent("modem init OK");
         pollPendingSMS();
     } else {
         Serial.println("[SIM] Reset FAILED");
         lastError = "Modem reset failed";
+        logEvent("modem init FAIL");
+        logEvent("ESP reboot 10s");
         publishStatus();
         // Модем не поднялся: перезагружаем плату (при загрузке снова power cycle),
         // иначе sim900Ok остался бы false и опрос сети больше не запускался бы.
         Serial.println("[SIM] Rebooting in 10s");
-        delay(10000);
+        waitWithMqtt(10000);
         ESP.restart();
     }
 
@@ -983,8 +1134,8 @@ void modemOff() {
     netCsq = 99;
     netNoReply = 0;
     smsPending = 0;
-    digitalWrite(SIM_POWER_PIN, LOW);
-    Serial.println("[SIM] Power OFF");
+    simPower(false);
+    logEvent("modem pwr OFF");
     publishStatus();
 }
 
@@ -1020,6 +1171,12 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
 
     Serial.printf("[MQTT] Command on %s: %s\n", topic, cmd.c_str());
 
+    // Команды, которые трогают модем/плату, — в журнал событий на экране
+    // (видно, что сброс пришёл извне по MQTT, а не от авто-сброса).
+    if (cmd == "reboot" || cmd == "reset-modem" || cmd == "modem-off" || cmd == "modem-on") {
+        logEvent("cmd %s", cmd.c_str());
+    }
+
     if (cmd == "reboot") {
         pendingCmd = CMD_REBOOT;
     } else if (cmd == "reset-modem") {
@@ -1045,6 +1202,7 @@ void setup() {
 
     // OLED — инициализация первым, чтобы показывать прогресс загрузки
     displayInit();
+    logEvent("boot: %s", resetReasonStr());
 
     // Watchdog
     esp_task_wdt_init(WDT_TIMEOUT_SEC, true);
@@ -1069,28 +1227,33 @@ void setup() {
     prefs.begin("smsgate", false);
     modemEnabled = prefs.getBool("modem_on", true);
     pinMode(SIM_POWER_PIN, OUTPUT);
-    digitalWrite(SIM_POWER_PIN, LOW);
-    Serial.println("[SIM] Power OFF");
-    simSerial.setRxBufferSize(1024);
-    simSerial.begin(SIM_BAUD, SERIAL_8N1, SIM_RX_PIN, SIM_TX_PIN);
+    simPower(false);  // UART поднимается в simPower(true), вместе с питанием
 
     if (!modemEnabled) {
         Serial.println("[SIM] Modem disabled by command (modem-off), staying off");
+        logEvent("modem kept OFF");
         displayBoot("SIM900 off", true);
         publishStatus();
     } else {
+        logEvent("modem pwr cycle");
         delay(2000);
-        digitalWrite(SIM_POWER_PIN, HIGH);
-        Serial.println("[SIM] Power ON (D4 HIGH)");
+        simPower(true);
         delay(3000);  // дать модему время запуститься
 
         if (!initSIM900()) {
             displayBoot("SIM900", false);
             Serial.println("[SIM] Init failed, will reboot in 10s");
-            delay(10000);
+            logEvent("modem init FAIL");
+            logEvent("ESP reboot 10s");
+            // До loop() дело не дойдёт, поэтому журнал показываем здесь:
+            // 3 с boot-экран с [FAIL], затем события до самой перезагрузки.
+            waitWithMqtt(3000);
+            displayEvents();
+            waitWithMqtt(7000);
             ESP.restart();
         }
         displayBoot("SIM900", true);
+        logEvent("modem init OK");
 
         // Проверить SMS оставшиеся на SIM с прошлого раза
         pollPendingSMS();
@@ -1165,6 +1328,7 @@ void loop() {
             lastAutoResetMs = millis();
             netNoReply = 0;
             lastError = "Modem hung, auto reset";
+            logEvent("auto reset");
             pendingCmd = CMD_RESET_MODEM;
         }
     }
@@ -1178,6 +1342,6 @@ void loop() {
     // Обновление дисплея
     if (millis() - lastDisplayMs > DISPLAY_UPDATE_MS) {
         lastDisplayMs = millis();
-        displayStatus();
+        displayTick();
     }
 }
